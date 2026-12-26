@@ -1,6 +1,14 @@
 const FoodListing = require('../models/FoodListing');
 const FoodRequest = require('../models/FoodRequest');
 const User = require('../models/User');
+const {
+  COLLECTIONS,
+  toDate,
+  populateField,
+  matchesSearch,
+  sortDocs,
+  paginateDocs,
+} = require('../config/firestoreHelpers');
 const { calculateSmartMatchScore } = require('../services/matchingService');
 const { notifyMultipleUsers } = require('../services/notificationService');
 
@@ -32,7 +40,6 @@ const createFoodListing = async (req, res, next) => {
       dietaryInfo,
     } = req.body;
 
-    // Validate availableUntil is in the future
     if (new Date(availableUntil) <= new Date()) {
       return res.status(400).json({
         success: false,
@@ -64,7 +71,7 @@ const createFoodListing = async (req, res, next) => {
         state: req.user.address?.state || 'State',
         zip: req.user.address?.zip || '',
         instructions: pickupLocation?.instructions || '',
-        coordinates: req.user.address?.coordinates || { lat: 28.6139, lng: 77.2090 },
+        coordinates: req.user.address?.coordinates || { lat: 28.6139, lng: 77.209 },
       },
       foodCondition: foodCondition || 'Freshly Prepared',
       image: image || '',
@@ -73,10 +80,12 @@ const createFoodListing = async (req, res, next) => {
       status: 'AVAILABLE',
     });
 
-    // Notify registered recipients about new surplus food in background
+    // Notify registered recipients about new surplus food
     try {
-      const recipientUsers = await User.find({ role: 'recipient', status: 'active' }).select('_id');
-      const recipientIds = recipientUsers.map((u) => u._id);
+      const recipientUsers = await User.findAll([['role', '==', 'recipient']]);
+      const recipientIds = recipientUsers
+        .filter((u) => u.status === 'active')
+        .map((u) => u._id);
       if (recipientIds.length > 0) {
         notifyMultipleUsers(recipientIds, {
           title: `🍲 New Food Available: ${listing.foodName}`,
@@ -116,80 +125,67 @@ const getFoodListings = async (req, res, next) => {
       limit = 20,
     } = req.query;
 
-    const query = {};
-
     // Auto expire listings whose availableUntil has passed
-    await FoodListing.updateMany(
-      {
-        availableUntil: { $lt: new Date() },
-        status: { $in: ['AVAILABLE', 'REQUESTED'] },
-      },
-      { $set: { status: 'EXPIRED' } }
+    await FoodListing.expirePastListings();
+
+    const whereClauses = [];
+    if (donorId) {
+      whereClauses.push(['donor', '==', donorId]);
+    } else if (status && status !== 'ALL') {
+      whereClauses.push(['status', '==', status]);
+    } else if (!status) {
+      whereClauses.push(['status', '==', 'AVAILABLE']);
+    }
+
+    let items = await FoodListing.findAll(whereClauses);
+
+    if (donorId && status && status !== 'ALL') {
+      items = items.filter((item) => item.status === status);
+    }
+
+    if (category && category !== 'All') {
+      items = items.filter((item) => item.category === category);
+    }
+
+    if (city && city.trim() !== '') {
+      const cityLower = city.trim().toLowerCase();
+      items = items.filter((item) =>
+        (item.pickupLocation?.city || '').toLowerCase().includes(cityLower)
+      );
+    }
+
+    if (minQuantity) {
+      const minQtyNum = Number(minQuantity);
+      items = items.filter((item) => Number(item.remainingQuantity ?? item.quantity) >= minQtyNum);
+    }
+
+    if (search && search.trim() !== '') {
+      items = items.filter((item) =>
+        matchesSearch(item, search, ['foodName', 'description', 'pickupLocation.city'])
+      );
+    }
+
+    if (sortBy === 'expiring_soon') {
+      items = sortDocs(items, 'availableUntil', 'asc');
+    } else if (sortBy === 'quantity_desc') {
+      items = sortDocs(items, 'remainingQuantity', 'desc');
+    } else if (sortBy === 'oldest') {
+      items = sortDocs(items, 'createdAt', 'asc');
+    } else {
+      items = sortDocs(items, 'createdAt', 'desc');
+    }
+
+    const { items: pageItems, count, total, page: pageNum, totalPages } = paginateDocs(items, page, limit);
+
+    const populated = await populateField(
+      pageItems,
+      'donor',
+      COLLECTIONS.USERS,
+      ['name', 'organizationName', 'organizationType', 'address.city']
     );
 
-    // Filter by status (default to AVAILABLE for public search if not specified)
-    if (status) {
-      if (status !== 'ALL') {
-        query.status = status;
-      }
-    } else if (!donorId) {
-      query.status = 'AVAILABLE';
-    }
-
-    // Donor specific query
-    if (donorId) {
-      query.donor = donorId;
-    }
-
-    // Category filter
-    if (category && category !== 'All') {
-      query.category = category;
-    }
-
-    // City filter
-    if (city) {
-      query['pickupLocation.city'] = new RegExp(city, 'i');
-    }
-
-    // Min quantity filter
-    if (minQuantity) {
-      query.remainingQuantity = { $gte: Number(minQuantity) };
-    }
-
-    // Search term
-    if (search && search.trim() !== '') {
-      query.$or = [
-        { foodName: { $regex: search.trim(), $options: 'i' } },
-        { description: { $regex: search.trim(), $options: 'i' } },
-        { 'pickupLocation.city': { $regex: search.trim(), $options: 'i' } },
-      ];
-    }
-
-    // Determine DB sorting
-    let sortOptions = { createdAt: -1 };
-    if (sortBy === 'expiring_soon') {
-      sortOptions = { availableUntil: 1 };
-    } else if (sortBy === 'quantity_desc') {
-      sortOptions = { remainingQuantity: -1 };
-    } else if (sortBy === 'oldest') {
-      sortOptions = { createdAt: 1 };
-    }
-
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 20;
-    const skip = (pageNum - 1) * limitNum;
-
-    const total = await FoodListing.countDocuments(query);
-    const listings = await FoodListing.find(query)
-      .populate('donor', 'name organizationName organizationType address.city')
-      .sort(sortOptions)
-      .skip(skip)
-      .limit(limitNum)
-      .lean();
-
-    // Calculate smart match score for each listing
     const listingsWithScores = await Promise.all(
-      listings.map(async (item) => {
+      populated.map(async (item) => {
         const matchData = await calculateSmartMatchScore(item, req.user || null);
         return {
           ...item,
@@ -198,17 +194,16 @@ const getFoodListings = async (req, res, next) => {
       })
     );
 
-    // If requested sort by smart match score
     if (sortBy === 'smart_match') {
       listingsWithScores.sort((a, b) => b.smartMatch.score - a.smartMatch.score);
     }
 
     res.json({
       success: true,
-      count: listingsWithScores.length,
+      count,
       total,
       page: pageNum,
-      totalPages: Math.ceil(total / limitNum) || 1,
+      totalPages,
       listings: listingsWithScores,
     });
   } catch (error) {
@@ -221,39 +216,42 @@ const getFoodListings = async (req, res, next) => {
 // @access  Public / Authenticated
 const getFoodListingById = async (req, res, next) => {
   try {
-    const listing = await FoodListing.findById(req.params.id)
-      .populate('donor', 'name email phone organizationName organizationType address')
-      .lean();
+    let listing = await FoodListing.findById(req.params.id);
 
     if (!listing) {
       return res.status(404).json({ success: false, message: 'Food listing not found.' });
     }
 
     // Auto expire check
-    if (listing.availableUntil < new Date() && listing.status === 'AVAILABLE') {
-      await FoodListing.findByIdAndUpdate(listing._id, { status: 'EXPIRED' });
-      listing.status = 'EXPIRED';
+    if (toDate(listing.availableUntil) < new Date() && listing.status === 'AVAILABLE') {
+      listing = await FoodListing.updateById(listing._id, { status: 'EXPIRED' });
     }
 
-    // Privacy Protection: only reveal donor's exact phone and street to the donor themselves, an admin,
-    // or a recipient who has an approved/active request for this listing
-    const isOwner = req.user && req.user.id === listing.donor._id.toString();
+    listing = await populateField(
+      listing,
+      'donor',
+      COLLECTIONS.USERS,
+      ['name', 'email', 'phone', 'organizationName', 'organizationType', 'address']
+    );
+
+    const donorId = listing.donor?._id || listing.donor;
+    const isOwner = req.user && req.user.id === donorId;
     const isAdmin = req.user && req.user.role === 'admin';
     let isApprovedRecipient = false;
 
     if (req.user && req.user.role === 'recipient') {
-      const approvedRequest = await FoodRequest.findOne({
-        listing: listing._id,
-        recipient: req.user.id,
-        status: { $in: ['APPROVED', 'COLLECTED', 'COMPLETED'] },
-      });
-      if (approvedRequest) isApprovedRecipient = true;
+      const reqs = await FoodRequest.findAll([['listing', '==', listing._id]]);
+      isApprovedRecipient = reqs.some(
+        (r) =>
+          r.recipient === req.user.id &&
+          ['APPROVED', 'COLLECTED', 'COMPLETED'].includes(r.status)
+      );
     }
 
-    if (!isOwner && !isAdmin && !isApprovedRecipient) {
-      // Obfuscate private contact information on public view
+    if (!isOwner && !isAdmin && !isApprovedRecipient && listing.donor) {
       listing.donor = {
         _id: listing.donor._id,
+        id: listing.donor.id,
         name: listing.donor.name,
         organizationName: listing.donor.organizationName,
         organizationType: listing.donor.organizationType,
@@ -262,7 +260,6 @@ const getFoodListingById = async (req, res, next) => {
           state: listing.donor.address?.state || listing.pickupLocation?.state,
         },
       };
-      // Keep exact pickup instructions private until approved
       listing.pickupLocation = {
         city: listing.pickupLocation?.city,
         state: listing.pickupLocation?.state,
@@ -294,15 +291,13 @@ const updateFoodListing = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Food listing not found.' });
     }
 
-    // Ownership check
-    if (listing.donor.toString() !== req.user.id && req.user.role !== 'admin') {
+    if (listing.donor !== req.user.id && req.user.role !== 'admin') {
       return res.status(403).json({
         success: false,
         message: 'Unauthorized: You can only edit your own listings.',
       });
     }
 
-    // Terminal states check
     if (['COMPLETED', 'CANCELLED'].includes(listing.status)) {
       return res.status(400).json({
         success: false,
@@ -323,30 +318,34 @@ const updateFoodListing = async (req, res, next) => {
       status,
     } = req.body;
 
-    if (foodName) listing.foodName = foodName;
-    if (category) listing.category = category;
-    if (description !== undefined) listing.description = description;
+    const updates = {};
+    if (foodName) updates.foodName = foodName;
+    if (category) updates.category = category;
+    if (description !== undefined) updates.description = description;
     if (quantity) {
-      listing.quantity = Number(quantity);
-      if (listing.remainingQuantity > Number(quantity)) {
-        listing.remainingQuantity = Number(quantity);
+      const qty = Number(quantity);
+      updates.quantity = qty;
+      if (listing.remainingQuantity > qty) {
+        updates.remainingQuantity = qty;
       }
     }
-    if (unit) listing.unit = unit;
-    if (availableUntil) listing.availableUntil = new Date(availableUntil);
-    if (pickupLocation) listing.pickupLocation = { ...listing.pickupLocation, ...pickupLocation };
-    if (foodCondition) listing.foodCondition = foodCondition;
-    if (image !== undefined) listing.image = image;
+    if (unit) updates.unit = unit;
+    if (availableUntil) updates.availableUntil = new Date(availableUntil);
+    if (pickupLocation) {
+      updates.pickupLocation = { ...listing.pickupLocation, ...pickupLocation };
+    }
+    if (foodCondition) updates.foodCondition = foodCondition;
+    if (image !== undefined) updates.image = image;
     if (status && ['AVAILABLE', 'DRAFT', 'CANCELLED'].includes(status)) {
-      listing.status = status;
+      updates.status = status;
     }
 
-    await listing.save();
+    const updated = await FoodListing.updateById(listing._id, updates);
 
     res.json({
       success: true,
       message: 'Listing updated successfully.',
-      listing,
+      listing: updated,
     });
   } catch (error) {
     next(error);
@@ -364,21 +363,15 @@ const cancelFoodListing = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Food listing not found.' });
     }
 
-    if (listing.donor.toString() !== req.user.id && req.user.role !== 'admin') {
+    if (listing.donor !== req.user.id && req.user.role !== 'admin') {
       return res.status(403).json({
         success: false,
         message: 'Unauthorized: You can only cancel your own listings.',
       });
     }
 
-    listing.status = 'CANCELLED';
-    await listing.save();
-
-    // Cancel any pending requests for this listing
-    await FoodRequest.updateMany(
-      { listing: listing._id, status: 'PENDING' },
-      { $set: { status: 'CANCELLED', rejectionReason: 'Listing cancelled by donor' } }
-    );
+    await FoodListing.updateById(listing._id, { status: 'CANCELLED' });
+    await FoodRequest.cancelPendingByListing(listing._id, 'Listing cancelled by donor');
 
     res.json({
       success: true,

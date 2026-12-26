@@ -10,6 +10,13 @@ node_modules/
 .env.test.local
 .env.production.local
 
+# Firebase credentials (NEVER commit service account keys)
+serviceAccountKey.json
+firebase-service-account*.json
+*-firebase-adminsdk-*.json
+firebase-debug.log*
+firestore-debug.log*
+
 # Build output
 dist/
 build/

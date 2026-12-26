@@ -36,7 +36,7 @@ const calculateDistanceKm = (lat1, lon1, lat2, lon2) => {
 const calculateSmartMatchScore = async (listing, recipient = null, weightsOverride = null) => {
   let weights = weightsOverride;
   if (!weights) {
-    const setting = await SystemSetting.findOne({ key: 'global_config' }).lean();
+    const setting = await SystemSetting.getByKey('global_config');
     weights = setting?.matchingWeights || {
       availability: 30,
       location: 25,

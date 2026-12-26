@@ -5,25 +5,20 @@ const errorHandler = (err, req, res, next) => {
   // Log error for developers
   console.error(`[Error Handler] ${err.name || 'Error'}: ${err.message}`);
 
-  // Mongoose bad ObjectId
-  if (err.name === 'CastError') {
-    const message = `Resource not found with id of ${err.value}`;
-    return res.status(404).json({ success: false, message });
+  // Firestore NOT_FOUND error (gRPC code 5)
+  if (err.code === 5 || err.code === 'not-found') {
+    return res.status(404).json({
+      success: false,
+      message: err.message || 'Requested resource was not found.',
+    });
   }
 
-  // Mongoose duplicate key
-  if (err.code === 11000) {
-    const field = Object.keys(err.keyValue || {})[0] || 'field';
-    const message = `A record with this ${field} already exists.`;
-    return res.status(400).json({ success: false, message });
-  }
-
-  // Mongoose validation error
-  if (err.name === 'ValidationError') {
-    const message = Object.values(err.errors)
-      .map((val) => val.message)
-      .join(', ');
-    return res.status(400).json({ success: false, message });
+  // Firestore ALREADY_EXISTS error (gRPC code 6)
+  if (err.code === 6 || err.code === 'already-exists' || err.code === 'DUPLICATE_EMAIL') {
+    return res.status(400).json({
+      success: false,
+      message: err.message || 'A record with this unique value already exists.',
+    });
   }
 
   // JsonWebTokenError

@@ -15,34 +15,30 @@ const getProfile = async (req, res, next) => {
 
     let stats = {};
     if (user.role === 'donor') {
-      const totalDonations = await FoodListing.countDocuments({ donor: user._id });
-      const activeDonations = await FoodListing.countDocuments({
-        donor: user._id,
-        status: { $in: ['AVAILABLE', 'REQUESTED', 'APPROVED'] },
-      });
-      const completedDonations = await Redistribution.countDocuments({
-        donor: user._id,
-        status: 'COMPLETED',
-      });
-      stats = { totalDonations, activeDonations, completedDonations };
+      const [donorListings, donorRedistributions] = await Promise.all([
+        FoodListing.findAll([['donor', '==', user._id]]),
+        Redistribution.findAll([['donor', '==', user._id]]),
+      ]);
+      stats = {
+        totalDonations: donorListings.length,
+        activeDonations: donorListings.filter((l) =>
+          ['AVAILABLE', 'REQUESTED', 'APPROVED'].includes(l.status)
+        ).length,
+        completedDonations: donorRedistributions.filter((r) => r.status === 'COMPLETED').length,
+      };
     } else if (user.role === 'recipient') {
-      const totalRequests = await FoodRequest.countDocuments({ recipient: user._id });
-      const pendingRequests = await FoodRequest.countDocuments({
-        recipient: user._id,
-        status: 'PENDING',
-      });
-      const completedRequests = await FoodRequest.countDocuments({
-        recipient: user._id,
-        status: 'COMPLETED',
-      });
-      stats = { totalRequests, pendingRequests, completedRequests };
+      const reqs = await FoodRequest.findAll([['recipient', '==', user._id]]);
+      stats = {
+        totalRequests: reqs.length,
+        pendingRequests: reqs.filter((r) => r.status === 'PENDING').length,
+        completedRequests: reqs.filter((r) => r.status === 'COMPLETED').length,
+      };
     } else if (user.role === 'volunteer') {
-      const assignedTasks = await Redistribution.countDocuments({ volunteer: user._id });
-      const completedTasks = await Redistribution.countDocuments({
-        volunteer: user._id,
-        status: 'COMPLETED',
-      });
-      stats = { assignedTasks, completedTasks };
+      const tasks = await Redistribution.findAll([['volunteer', '==', user._id]]);
+      stats = {
+        assignedTasks: tasks.length,
+        completedTasks: tasks.filter((t) => t.status === 'COMPLETED').length,
+      };
     }
 
     res.json({
@@ -69,29 +65,30 @@ const updateProfile = async (req, res, next) => {
       preferences,
     } = req.body;
 
-    const user = await User.findById(req.user.id);
-    if (!user) {
+    const existing = await User.findById(req.user.id);
+    if (!existing) {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
 
-    if (name) user.name = name;
-    if (phone) user.phone = phone;
-    if (organizationName !== undefined) user.organizationName = organizationName;
-    if (organizationType) user.organizationType = organizationType;
+    const updates = {};
+    if (name) updates.name = name;
+    if (phone) updates.phone = phone;
+    if (organizationName !== undefined) updates.organizationName = organizationName;
+    if (organizationType) updates.organizationType = organizationType;
     if (address) {
-      user.address = {
-        ...user.address,
+      updates.address = {
+        ...existing.address,
         ...address,
       };
     }
     if (preferences) {
-      user.preferences = {
-        ...user.preferences,
+      updates.preferences = {
+        ...existing.preferences,
         ...preferences,
       };
     }
 
-    await user.save();
+    const user = await User.updateById(req.user.id, updates);
 
     res.json({
       success: true,

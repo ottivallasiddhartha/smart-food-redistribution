@@ -1,59 +1,37 @@
-const mongoose = require('mongoose');
+const { getDb } = require('../config/firebase');
+const {
+  COLLECTIONS,
+  getAllDocs,
+  deleteCollection,
+} = require('../config/firestoreHelpers');
 
-const adminLogSchema = new mongoose.Schema(
-  {
-    admin: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: 'User',
-      required: true,
-      index: true,
-    },
-    action: {
-      type: String,
-      required: true,
-      enum: [
-        'USER_SUSPENDED',
-        'USER_ACTIVATED',
-        'ROLE_CHANGED',
-        'LISTING_MODERATED',
-        'LISTING_CANCELLED',
-        'REWARD_AWARDED',
-        'REWARD_REVERSED',
-        'REWARD_RULE_CREATED',
-        'REWARD_RULE_UPDATED',
-        'REWARD_RULE_DELETED',
-        'REQUEST_OVERRIDE',
-        'TRANSACTION_UPDATED',
-        'SETTINGS_UPDATED',
-        'DONOR_ID_APPROVED',
-        'DONOR_ID_REJECTED',
-        'WEEKLY_REQUEST_LIMIT_UPDATED',
-      ],
-      index: true,
-    },
-    targetType: {
-      type: String,
-      required: true,
-      enum: ['User', 'FoodListing', 'FoodRequest', 'Redistribution', 'Reward', 'RewardRule', 'SystemSetting'],
-    },
-    targetId: {
-      type: String,
-      default: '',
-    },
-    description: {
-      type: String,
-      required: true,
-    },
-    ipAddress: {
-      type: String,
-      default: '127.0.0.1',
-    },
-  },
-  {
-    timestamps: true,
-  }
-);
+const COLLECTION = COLLECTIONS.ADMIN_LOGS;
 
-adminLogSchema.index({ createdAt: -1 });
+const create = async (input) => {
+  const now = new Date();
+  const data = {
+    admin: input.admin,
+    action: input.action,
+    targetType: input.targetType,
+    targetId: input.targetId ? String(input.targetId) : '',
+    description: String(input.description || ''),
+    ipAddress: input.ipAddress || '127.0.0.1',
+    createdAt: input.createdAt || now,
+    updatedAt: now,
+  };
 
-module.exports = mongoose.model('AdminLog', adminLogSchema);
+  const ref = getDb().collection(COLLECTION).doc();
+  await ref.set(data);
+  return { ...data, _id: ref.id, id: ref.id };
+};
+
+const findAll = (whereClauses = []) => getAllDocs(COLLECTION, whereClauses);
+
+const deleteAll = () => deleteCollection(COLLECTION);
+
+module.exports = {
+  COLLECTION,
+  create,
+  findAll,
+  deleteAll,
+};

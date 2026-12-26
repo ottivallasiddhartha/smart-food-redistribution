@@ -1,3 +1,13 @@
+const { getDb } = require('../config/firebase');
+const {
+  COLLECTIONS,
+  toDate,
+  serializeDoc,
+  populateField,
+  sortDocs,
+  pickFields,
+  createAppError,
+} = require('../config/firestoreHelpers');
 const FoodRequest = require('../models/FoodRequest');
 const FoodListing = require('../models/FoodListing');
 const Redistribution = require('../models/Redistribution');
@@ -23,7 +33,6 @@ const createRequest = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Food listing not found.' });
     }
 
-    // Verify listing is open for requests
     if (listing.status !== 'AVAILABLE' && listing.status !== 'REQUESTED') {
       return res.status(400).json({
         success: false,
@@ -31,17 +40,14 @@ const createRequest = async (req, res, next) => {
       });
     }
 
-    // Verify listing has not expired
-    if (new Date() > new Date(listing.availableUntil)) {
-      listing.status = 'EXPIRED';
-      await listing.save();
+    if (new Date() > toDate(listing.availableUntil)) {
+      await FoodListing.updateById(listing._id, { status: 'EXPIRED' });
       return res.status(400).json({
         success: false,
         message: 'This food listing has expired and can no longer receive requests.',
       });
     }
 
-    // Verify requested quantity
     const qty = Number(requestedQuantity);
     if (!qty || qty <= 0) {
       return res.status(400).json({
@@ -58,12 +64,10 @@ const createRequest = async (req, res, next) => {
       });
     }
 
-    // Check if recipient already has a pending request for this listing
-    const existingPending = await FoodRequest.findOne({
-      listing: listing._id,
-      recipient: req.user.id,
-      status: 'PENDING',
-    });
+    const existingForListing = await FoodRequest.findAll([['listing', '==', listing._id]]);
+    const existingPending = existingForListing.find(
+      (r) => r.recipient === req.user.id && r.status === 'PENDING'
+    );
     if (existingPending) {
       return res.status(400).json({
         success: false,
@@ -71,8 +75,7 @@ const createRequest = async (req, res, next) => {
       });
     }
 
-    // Prevent donor from requesting their own food
-    if (listing.donor.toString() === req.user.id) {
+    if (listing.donor === req.user.id) {
       return res.status(400).json({
         success: false,
         message: 'You cannot request your own food listing.',
@@ -109,13 +112,10 @@ const createRequest = async (req, res, next) => {
       throw error;
     }
 
-    // Update listing state to REQUESTED if still AVAILABLE
     if (listing.status === 'AVAILABLE') {
-      listing.status = 'REQUESTED';
-      await listing.save();
+      await FoodListing.updateById(listing._id, { status: 'REQUESTED' });
     }
 
-    // Notify donor of incoming request
     await createNotification({
       userId: listing.donor,
       title: `📩 New Request for ${listing.foodName}`,
@@ -143,28 +143,53 @@ const createRequest = async (req, res, next) => {
 const getRequests = async (req, res, next) => {
   try {
     const { status, listingId } = req.query;
-    const query = {};
+    const whereClauses = [];
+
+    if (req.user.role === 'donor') {
+      whereClauses.push(['donor', '==', req.user.id]);
+    } else if (req.user.role === 'recipient') {
+      whereClauses.push(['recipient', '==', req.user.id]);
+    } else if (listingId) {
+      whereClauses.push(['listing', '==', listingId]);
+    } else if (status && status !== 'ALL') {
+      whereClauses.push(['status', '==', status]);
+    }
+
+    let requests = await FoodRequest.findAll(whereClauses);
 
     if (status && status !== 'ALL') {
-      query.status = status;
+      requests = requests.filter((r) => r.status === status);
     }
     if (listingId) {
-      query.listing = listingId;
+      requests = requests.filter((r) => r.listing === listingId);
     }
 
-    // Role-based scoping
-    if (req.user.role === 'donor') {
-      query.donor = req.user.id;
-    } else if (req.user.role === 'recipient') {
-      query.recipient = req.user.id;
-    }
-    // Admins see all requests
-
-    const requests = await FoodRequest.find(query)
-      .populate('listing', 'foodName category quantity unit pickupLocation availableUntil status image')
-      .populate('recipient', 'name organizationName organizationType phone email address.city')
-      .populate('donor', 'name organizationName organizationType phone email')
-      .sort({ createdAt: -1 });
+    requests = sortDocs(requests, 'createdAt', 'desc');
+    requests = await populateField(requests, 'listing', COLLECTIONS.FOOD_LISTINGS, [
+      'foodName',
+      'category',
+      'quantity',
+      'unit',
+      'pickupLocation',
+      'availableUntil',
+      'status',
+      'image',
+    ]);
+    requests = await populateField(requests, 'recipient', COLLECTIONS.USERS, [
+      'name',
+      'organizationName',
+      'organizationType',
+      'phone',
+      'email',
+      'address.city',
+    ]);
+    requests = await populateField(requests, 'donor', COLLECTIONS.USERS, [
+      'name',
+      'organizationName',
+      'organizationType',
+      'phone',
+      'email',
+    ]);
 
     res.json({
       success: true,
@@ -180,18 +205,21 @@ const getMyWeeklyRequestHistory = async (req, res, next) => {
   try {
     const week = getIndianWeek();
     await initializeWeeklyRequestUsage(User, FoodRequest, req.user.id);
-    const user = await User.findById(req.user.id).select('weeklyRequestLimit weeklyRequestUsage');
+    const user = await User.findById(req.user.id);
     if (!user) {
       return res.status(404).json({ success: false, message: 'Recipient not found.' });
     }
-    const requests = await FoodRequest.find({
-      recipient: req.user.id,
-      requestTime: { $gte: week.weekStart, $lt: week.nextReset },
-    })
-      .select('listing status requestedQuantity requestTime rejectionReason')
-      .populate('listing', 'foodName unit')
-      .sort({ requestTime: -1 })
-      .lean();
+
+    const allRequests = await FoodRequest.findAll([['recipient', '==', req.user.id]]);
+    let requests = allRequests
+      .filter((r) => {
+        const rt = toDate(r.requestTime);
+        return rt && rt >= week.weekStart && rt < week.nextReset;
+      })
+      .map((r) => pickFields(r, ['listing', 'status', 'requestedQuantity', 'requestTime', 'rejectionReason']));
+
+    requests = sortDocs(requests, 'requestTime', 'desc');
+    requests = await populateField(requests, 'listing', COLLECTIONS.FOOD_LISTINGS, ['foodName', 'unit']);
 
     res.json({
       success: true,
@@ -214,19 +242,35 @@ const getMyWeeklyRequestHistory = async (req, res, next) => {
 // @access  Private
 const getRequestById = async (req, res, next) => {
   try {
-    const request = await FoodRequest.findById(req.params.id)
-      .populate('listing')
-      .populate('recipient', 'name organizationName organizationType phone email address')
-      .populate('donor', 'name organizationName organizationType phone email address');
-
+    let request = await FoodRequest.findById(req.params.id);
     if (!request) {
       return res.status(404).json({ success: false, message: 'Request not found.' });
     }
 
+    request = await populateField(request, 'listing', COLLECTIONS.FOOD_LISTINGS);
+    request = await populateField(request, 'recipient', COLLECTIONS.USERS, [
+      'name',
+      'organizationName',
+      'organizationType',
+      'phone',
+      'email',
+      'address',
+    ]);
+    request = await populateField(request, 'donor', COLLECTIONS.USERS, [
+      'name',
+      'organizationName',
+      'organizationType',
+      'phone',
+      'email',
+      'address',
+    ]);
+
+    const recipientId = request.recipient?._id || request.recipient;
+    const donorId = request.donor?._id || request.donor;
     const isAuthorized =
       req.user.role === 'admin' ||
-      req.user.id === request.recipient._id.toString() ||
-      req.user.id === request.donor._id.toString();
+      req.user.id === recipientId ||
+      req.user.id === donorId;
 
     if (!isAuthorized) {
       return res.status(403).json({ success: false, message: 'Unauthorized to view this request.' });
@@ -246,67 +290,98 @@ const getRequestById = async (req, res, next) => {
 // @access  Private (Donor, Admin)
 const approveRequest = async (req, res, next) => {
   try {
-    const request = await FoodRequest.findById(req.params.id)
-      .populate('listing')
-      .populate('recipient', 'name email phone');
+    const db = getDb();
+    const requestRef = db.collection(COLLECTIONS.FOOD_REQUESTS).doc(req.params.id);
 
-    if (!request) {
-      return res.status(404).json({ success: false, message: 'Request not found.' });
-    }
+    const { request, listing, redistribution } = await db.runTransaction(async (tx) => {
+      const requestSnap = await tx.get(requestRef);
+      if (!requestSnap.exists) {
+        throw createAppError('Request not found.', 404);
+      }
+      const reqDoc = serializeDoc(requestSnap);
 
-    // Verify ownership or admin
-    if (request.donor.toString() !== req.user.id && req.user.role !== 'admin') {
-      return res.status(403).json({
-        success: false,
-        message: 'Unauthorized: Only the listing donor or admin can approve this request.',
+      if (reqDoc.donor !== req.user.id && req.user.role !== 'admin') {
+        throw createAppError('Unauthorized: Only the listing donor or admin can approve this request.', 403);
+      }
+
+      if (reqDoc.status !== 'PENDING') {
+        throw createAppError(`Request is already in ${reqDoc.status} status and cannot be approved.`, 400);
+      }
+
+      const listingRef = db.collection(COLLECTIONS.FOOD_LISTINGS).doc(reqDoc.listing);
+      const listingSnap = await tx.get(listingRef);
+      if (!listingSnap.exists) {
+        throw createAppError('Associated food listing not found.', 404);
+      }
+      const listingDoc = serializeDoc(listingSnap);
+
+      const currentRemaining =
+        listingDoc.remainingQuantity !== undefined ? listingDoc.remainingQuantity : listingDoc.quantity;
+
+      if (reqDoc.requestedQuantity > currentRemaining) {
+        throw createAppError(
+          `Insufficient quantity available (${currentRemaining} ${listingDoc.unit}) for requested quantity (${reqDoc.requestedQuantity} ${listingDoc.unit}).`,
+          400
+        );
+      }
+
+      const now = new Date();
+      const newRemaining = currentRemaining - reqDoc.requestedQuantity;
+      const listingUpdates = {
+        remainingQuantity: newRemaining,
+        updatedAt: now,
+      };
+      if (newRemaining <= 0) {
+        listingUpdates.status = 'APPROVED';
+      }
+      tx.update(listingRef, listingUpdates);
+
+      tx.update(requestRef, {
+        status: 'APPROVED',
+        approvalTime: now,
+        updatedAt: now,
       });
-    }
 
-    if (request.status !== 'PENDING') {
-      return res.status(400).json({
-        success: false,
-        message: `Request is already in ${request.status} status and cannot be approved.`,
-      });
-    }
+      // Deterministic doc ID enforces 1 redistribution per approved request
+      const redistRef = db.collection(COLLECTIONS.REDISTRIBUTIONS).doc(reqDoc._id);
+      const redistData = {
+        listing: listingDoc._id,
+        request: reqDoc._id,
+        donor: reqDoc.donor,
+        recipient: reqDoc.recipient,
+        volunteer: null,
+        quantity: reqDoc.requestedQuantity,
+        unit: listingDoc.unit || 'Meals',
+        pickupLocation: {
+          address: listingDoc.pickupLocation?.address || 'Community Center',
+          city: listingDoc.pickupLocation?.city || 'Metropolis',
+          state: listingDoc.pickupLocation?.state || 'State',
+          zip: listingDoc.pickupLocation?.zip || '',
+          instructions: listingDoc.pickupLocation?.instructions || '',
+        },
+        scheduledTime: new Date(Date.now() + 2 * 60 * 60 * 1000),
+        handoverTime: null,
+        status: 'SCHEDULED',
+        donorConfirmed: false,
+        recipientConfirmed: false,
+        volunteerConfirmed: false,
+        verificationNotes: '',
+        verificationCode: Redistribution.generateVerificationCode(),
+        cancellationReason: '',
+        createdAt: now,
+        updatedAt: now,
+      };
+      tx.set(redistRef, redistData);
 
-    const listing = request.listing;
-    const currentRemaining = listing.remainingQuantity !== undefined ? listing.remainingQuantity : listing.quantity;
-
-    if (request.requestedQuantity > currentRemaining) {
-      return res.status(400).json({
-        success: false,
-        message: `Insufficient quantity available (${currentRemaining} ${listing.unit}) for requested quantity (${request.requestedQuantity} ${listing.unit}).`,
-      });
-    }
-
-    // Update remaining quantity
-    listing.remainingQuantity = currentRemaining - request.requestedQuantity;
-    if (listing.remainingQuantity <= 0) {
-      listing.status = 'APPROVED'; // All quantity allocated
-    }
-    await listing.save();
-
-    // Mark request approved
-    request.status = 'APPROVED';
-    request.approvalTime = new Date();
-    await request.save();
-
-    // Create Redistribution transaction record
-    const redistribution = await Redistribution.create({
-      listing: listing._id,
-      request: request._id,
-      donor: request.donor,
-      recipient: request.recipient._id,
-      quantity: request.requestedQuantity,
-      unit: listing.unit,
-      pickupLocation: listing.pickupLocation,
-      scheduledTime: new Date(Date.now() + 2 * 60 * 60 * 1000), // Default 2 hours window
-      status: 'SCHEDULED',
+      return {
+        request: { ...reqDoc, status: 'APPROVED', approvalTime: now },
+        listing: { ...listingDoc, ...listingUpdates },
+        redistribution: { ...redistData, _id: redistRef.id, id: redistRef.id },
+      };
     });
 
-    // Notify recipient of approval with verification instructions
     await createNotification({
-      userId: request.recipient._id,
+      userId: request.recipient,
       title: '✅ Request Approved!',
       type: 'REQUEST_APPROVED',
       message: `Your request for ${request.requestedQuantity} ${listing.unit} of ${listing.foodName} has been approved. Verification Code: ${redistribution.verificationCode}`,
@@ -334,13 +409,13 @@ const approveRequest = async (req, res, next) => {
 const rejectRequest = async (req, res, next) => {
   try {
     const { reason } = req.body;
-    const request = await FoodRequest.findById(req.params.id).populate('listing');
+    const request = await FoodRequest.findById(req.params.id);
 
     if (!request) {
       return res.status(404).json({ success: false, message: 'Request not found.' });
     }
 
-    if (request.donor.toString() !== req.user.id && req.user.role !== 'admin') {
+    if (request.donor !== req.user.id && req.user.role !== 'admin') {
       return res.status(403).json({
         success: false,
         message: 'Unauthorized: Only the listing donor or admin can reject this request.',
@@ -354,33 +429,33 @@ const rejectRequest = async (req, res, next) => {
       });
     }
 
-    request.status = 'REJECTED';
-    request.rejectionReason = reason || 'Declined by donor';
-    request.rejectionTime = new Date();
-    await request.save();
-
-    // Check if listing has any other pending requests; if not, revert status to AVAILABLE
-    const otherPending = await FoodRequest.countDocuments({
-      listing: request.listing._id,
-      status: 'PENDING',
+    const listing = await FoodListing.findById(request.listing);
+    const updatedRequest = await FoodRequest.updateById(request._id, {
+      status: 'REJECTED',
+      rejectionReason: reason || 'Declined by donor',
+      rejectionTime: new Date(),
     });
-    if (otherPending === 0 && request.listing.remainingQuantity > 0) {
-      await FoodListing.findByIdAndUpdate(request.listing._id, { status: 'AVAILABLE' });
+
+    if (listing) {
+      const siblingRequests = await FoodRequest.findAll([['listing', '==', listing._id]]);
+      const otherPending = siblingRequests.filter((r) => r.status === 'PENDING').length;
+      if (otherPending === 0 && listing.remainingQuantity > 0) {
+        await FoodListing.updateById(listing._id, { status: 'AVAILABLE' });
+      }
     }
 
-    // Notify recipient
     await createNotification({
       userId: request.recipient,
       title: 'Request Declined',
       type: 'REQUEST_REJECTED',
-      message: `Your request for ${request.listing.foodName} was not approved: ${request.rejectionReason}.`,
-      data: { listingId: request.listing._id, requestId: request._id },
+      message: `Your request for ${listing?.foodName || 'food'} was not approved: ${updatedRequest.rejectionReason}.`,
+      data: { listingId: request.listing, requestId: request._id },
     });
 
     res.json({
       success: true,
       message: 'Request has been rejected.',
-      request,
+      request: updatedRequest,
     });
   } catch (error) {
     next(error);
@@ -398,7 +473,7 @@ const cancelRequest = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Request not found.' });
     }
 
-    if (request.recipient.toString() !== req.user.id && req.user.role !== 'admin') {
+    if (request.recipient !== req.user.id && req.user.role !== 'admin') {
       return res.status(403).json({
         success: false,
         message: 'Unauthorized: You can only cancel your own requests.',
@@ -412,8 +487,7 @@ const cancelRequest = async (req, res, next) => {
       });
     }
 
-    request.status = 'CANCELLED';
-    await request.save();
+    await FoodRequest.updateById(request._id, { status: 'CANCELLED' });
 
     res.json({
       success: true,

@@ -1,125 +1,158 @@
-const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
+const { getDb } = require('../config/firebase');
+const {
+  COLLECTIONS,
+  isValidId,
+  serializeDoc,
+  stripSensitiveUserFields,
+  deleteSubcollection,
+  getAllDocs,
+  deleteCollection,
+} = require('../config/firestoreHelpers');
 
-const userSchema = new mongoose.Schema(
-  {
-    name: {
-      type: String,
-      required: [true, 'Full name is required'],
-      trim: true,
-      maxlength: 100,
-    },
-    email: {
-      type: String,
-      required: [true, 'Email is required'],
-      unique: true,
-      lowercase: true,
-      trim: true,
-      match: [/^\S+@\S+\.\S+$/, 'Please provide a valid email address'],
-    },
-    password: {
-      type: String,
-      required: [true, 'Password is required'],
-      minlength: 6,
-      select: false, // Don't return password by default in queries
-    },
-    phone: {
-      type: String,
-      required: [true, 'Phone number is required'],
-      trim: true,
-    },
-    role: {
-      type: String,
-      enum: ['donor', 'recipient', 'volunteer', 'admin'],
-      default: 'donor',
-      required: true,
-    },
-    status: {
-      type: String,
-      enum: ['active', 'suspended'],
-      default: 'active',
-    },
-    organizationName: {
-      type: String,
-      trim: true,
-      default: '',
-    },
-    organizationType: {
-      type: String,
-      enum: ['NGO', 'Shelter', 'Community Kitchen', 'Food Bank', 'Restaurant', 'Caterer', 'Supermarket', 'Individual', 'Other'],
-      default: 'Individual',
-    },
-    address: {
-      street: { type: String, default: '' },
-      city: { type: String, default: 'Metropolis' },
-      state: { type: String, default: 'State' },
-      zip: { type: String, default: '' },
-      coordinates: {
-        lat: { type: Number, default: 28.6139 },
-        lng: { type: Number, default: 77.2090 },
-      },
-    },
-    rewardPoints: {
-      type: Number,
-      default: 0,
-      min: 0,
-    },
-    weeklyRequestLimit: {
-      type: Number,
-      default: 3,
-      min: 0,
-      max: 1000,
-    },
-    weeklyRequestUsage: {
-      weekStart: { type: Date },
-      count: { type: Number, default: 0, min: 0 },
-    },
-    preferences: {
-      preferredCategories: [{ type: String }],
-      maxDistanceKm: { type: Number, default: 20 },
-    },
-    isVerified: {
-      type: Boolean,
-      default: true,
-    },
-    governmentId: {
-      type: {
-        type: String,
-        enum: ['Aadhaar Card', 'PAN Card', 'Voter ID', 'Driving Licence', 'Passport'],
-      },
-      status: {
-        type: String,
-        enum: ['Pending', 'Approved', 'Rejected'],
-        default: 'Pending',
-      },
-      rejectionReason: { type: String, default: '' },
-      submittedAt: { type: Date },
-      reviewedAt: { type: Date },
-      reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
-      mimeType: { type: String },
-      fileSize: { type: Number },
-      documentData: { type: Buffer, select: false },
-    },
-  },
-  {
-    timestamps: true,
+const COLLECTION = COLLECTIONS.USERS;
+
+const buildUserData = async (input) => {
+  const now = new Date();
+  let hashedPassword = input.password;
+  if (typeof hashedPassword === 'string' && !hashedPassword.startsWith('$2')) {
+    const salt = await bcrypt.genSalt(10);
+    hashedPassword = await bcrypt.hash(hashedPassword, salt);
   }
-);
 
-// Password hash middleware
-userSchema.pre('save', async function (next) {
-  if (!this.isModified('password')) return next();
-  const salt = await bcrypt.genSalt(10);
-  this.password = await bcrypt.hash(this.password, salt);
-  next();
-});
-
-// Compare password helper method
-userSchema.methods.matchPassword = async function (enteredPassword) {
-  return await bcrypt.compare(enteredPassword, this.password);
+  return {
+    name: String(input.name || '').trim().slice(0, 100),
+    email: String(input.email || '').trim().toLowerCase(),
+    password: hashedPassword,
+    phone: String(input.phone || '').trim(),
+    role: input.role || 'donor',
+    status: input.status || 'active',
+    organizationName: String(input.organizationName || '').trim(),
+    organizationType: input.organizationType || 'Individual',
+    address: {
+      street: input.address?.street || '',
+      city: input.address?.city || 'Metropolis',
+      state: input.address?.state || 'State',
+      zip: input.address?.zip || '',
+      coordinates: {
+        lat: Number(input.address?.coordinates?.lat) || 28.6139,
+        lng: Number(input.address?.coordinates?.lng) || 77.209,
+      },
+    },
+    rewardPoints: typeof input.rewardPoints === 'number' ? Math.max(0, input.rewardPoints) : 0,
+    weeklyRequestLimit: Number.isInteger(input.weeklyRequestLimit) ? input.weeklyRequestLimit : 3,
+    weeklyRequestUsage: input.weeklyRequestUsage || null,
+    preferences: {
+      preferredCategories: Array.isArray(input.preferences?.preferredCategories)
+        ? input.preferences.preferredCategories
+        : [],
+      maxDistanceKm: Number(input.preferences?.maxDistanceKm) || 20,
+    },
+    isVerified: input.isVerified !== undefined ? Boolean(input.isVerified) : true,
+    governmentId: input.governmentId
+      ? {
+          type: input.governmentId.type || '',
+          status: input.governmentId.status || 'Pending',
+          rejectionReason: input.governmentId.rejectionReason || '',
+          submittedAt: input.governmentId.submittedAt || null,
+          reviewedAt: input.governmentId.reviewedAt || null,
+          reviewedBy: input.governmentId.reviewedBy || null,
+          mimeType: input.governmentId.mimeType || null,
+          fileSize: input.governmentId.fileSize || null,
+          hasDocument: Boolean(input.governmentId.hasDocument),
+        }
+      : null,
+    createdAt: input.createdAt || now,
+    updatedAt: now,
+  };
 };
 
-// Compound index for role and status
-userSchema.index({ role: 1, status: 1 });
+const findById = async (id, { includePassword = false } = {}) => {
+  if (!isValidId(id)) return null;
+  const snap = await getDb().collection(COLLECTION).doc(id).get();
+  if (!snap.exists) return null;
+  const doc = serializeDoc(snap);
+  return includePassword ? doc : stripSensitiveUserFields(doc);
+};
 
-module.exports = mongoose.model('User', userSchema);
+const findByEmail = async (email, { includePassword = false } = {}) => {
+  if (!email) return null;
+  const normalized = String(email).trim().toLowerCase();
+  const snap = await getDb()
+    .collection(COLLECTION)
+    .where('email', '==', normalized)
+    .limit(1)
+    .get();
+  if (snap.empty) return null;
+  const doc = serializeDoc(snap.docs[0]);
+  return includePassword ? doc : stripSensitiveUserFields(doc);
+};
+
+const findAll = async (whereClauses = []) => {
+  const docs = await getAllDocs(COLLECTION, whereClauses);
+  return docs.map(stripSensitiveUserFields);
+};
+
+const create = async (input) => {
+  const db = getDb();
+  const email = String(input.email || '').trim().toLowerCase();
+  const existing = await findByEmail(email);
+  if (existing) {
+    const err = new Error('A user with this email address already exists.');
+    err.statusCode = 400;
+    err.code = 'DUPLICATE_EMAIL';
+    throw err;
+  }
+
+  const data = await buildUserData({ ...input, email });
+  const ref = db.collection(COLLECTION).doc();
+  await ref.set(data);
+  const created = stripSensitiveUserFields({ ...data, _id: ref.id, id: ref.id });
+  return created;
+};
+
+const updateById = async (id, updates) => {
+  if (!isValidId(id)) return null;
+  const ref = getDb().collection(COLLECTION).doc(id);
+  const payload = { ...updates, updatedAt: new Date() };
+  if (payload.password && !payload.password.startsWith('$2')) {
+    const salt = await bcrypt.genSalt(10);
+    payload.password = await bcrypt.hash(payload.password, salt);
+  }
+  await ref.update(payload);
+  return findById(id);
+};
+
+const deleteById = async (id) => {
+  if (!isValidId(id)) return false;
+  const ref = getDb().collection(COLLECTION).doc(id);
+  await deleteSubcollection(ref, COLLECTIONS.GOV_ID_CHUNKS);
+  await ref.delete();
+  return true;
+};
+
+const matchPassword = async (enteredPassword, hashedPassword) => {
+  if (!enteredPassword || !hashedPassword) return false;
+  return bcrypt.compare(enteredPassword, hashedPassword);
+};
+
+const count = async (whereClauses = []) => {
+  const docs = await getAllDocs(COLLECTION, whereClauses);
+  return docs.length;
+};
+
+const deleteAll = () => deleteCollection(COLLECTION);
+
+module.exports = {
+  COLLECTION,
+  findById,
+  findByEmail,
+  findAll,
+  create,
+  updateById,
+  deleteById,
+  matchPassword,
+  count,
+  deleteAll,
+  stripSensitiveUserFields,
+};

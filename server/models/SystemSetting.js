@@ -1,40 +1,62 @@
-const mongoose = require('mongoose');
+const { getDb } = require('../config/firebase');
+const {
+  COLLECTIONS,
+  serializeDoc,
+  deleteCollection,
+} = require('../config/firestoreHelpers');
 
-const systemSettingSchema = new mongoose.Schema(
-  {
-    key: {
-      type: String,
-      required: true,
-      unique: true,
-      default: 'global_config',
-    },
-    platformName: {
-      type: String,
-      default: 'Smart Food Redistribution & Reward System',
-    },
-    matchingWeights: {
-      availability: { type: Number, default: 30 }, // 30%
-      location: { type: Number, default: 25 },     // 25%
-      quantity: { type: Number, default: 20 },     // 20%
-      category: { type: Number, default: 15 },     // 15%
-      timing: { type: Number, default: 10 },       // 10%
-    },
-    allowPublicRegistration: {
-      type: Boolean,
-      default: true,
-    },
-    autoApproveVerifiedDonors: {
-      type: Boolean,
-      default: false,
-    },
-    supportEmail: {
-      type: String,
-      default: 'support@smartfood.org',
-    },
+const COLLECTION = COLLECTIONS.SYSTEM_SETTINGS;
+
+const DEFAULT_SETTINGS = {
+  key: 'global_config',
+  platformName: 'Smart Food Redistribution & Reward System',
+  matchingWeights: {
+    availability: 30,
+    location: 25,
+    quantity: 20,
+    category: 15,
+    timing: 10,
   },
-  {
-    timestamps: true,
-  }
-);
+  allowPublicRegistration: true,
+  autoApproveVerifiedDonors: false,
+  supportEmail: 'support@smartfood.org',
+};
 
-module.exports = mongoose.model('SystemSetting', systemSettingSchema);
+const getByKey = async (key = 'global_config') => {
+  const snap = await getDb().collection(COLLECTION).doc(key).get();
+  return serializeDoc(snap);
+};
+
+const upsert = async (key = 'global_config', input = {}) => {
+  const now = new Date();
+  const ref = getDb().collection(COLLECTION).doc(key);
+  const snap = await ref.get();
+  const existing = snap.exists ? snap.data() : DEFAULT_SETTINGS;
+
+  const data = {
+    ...DEFAULT_SETTINGS,
+    ...existing,
+    ...input,
+    key,
+    matchingWeights: {
+      ...DEFAULT_SETTINGS.matchingWeights,
+      ...(existing.matchingWeights || {}),
+      ...(input.matchingWeights || {}),
+    },
+    createdAt: existing.createdAt || now,
+    updatedAt: now,
+  };
+
+  await ref.set(data);
+  return { ...data, _id: key, id: key };
+};
+
+const deleteAll = () => deleteCollection(COLLECTION);
+
+module.exports = {
+  COLLECTION,
+  DEFAULT_SETTINGS,
+  getByKey,
+  upsert,
+  deleteAll,
+};

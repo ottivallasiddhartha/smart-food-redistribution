@@ -1,10 +1,15 @@
-const Reward = require('../models/Reward');
+const { getDb, FieldValue } = require('../config/firebase');
+const {
+  COLLECTIONS,
+  serializeDoc,
+  stripSensitiveUserFields,
+} = require('../config/firestoreHelpers');
 const RewardRule = require('../models/RewardRule');
 const User = require('../models/User');
 const { createNotification } = require('./notificationService');
 
 /**
- * Award reward points based on active rules.
+ * Award reward points based on active rules using a Firestore transaction.
  * Strictly prevents duplicate awards for the same transaction & rule key.
  */
 const awardPoints = async ({
@@ -15,72 +20,98 @@ const awardPoints = async ({
   fallbackPoints = 10,
 }) => {
   try {
-    // 1. Duplicate check: if transactionId is provided, verify no existing reward
-    if (transactionId) {
-      const existing = await Reward.findOne({
-        user: userId,
-        transaction: transactionId,
-        ruleKey,
-        status: { $in: ['AWARDED', 'VERIFIED'] },
-      });
-      if (existing) {
-        return {
-          success: false,
-          alreadyAwarded: true,
-          reward: existing,
-          message: 'Reward points have already been granted for this activity.',
-        };
-      }
-    }
+    const db = getDb();
 
-    // 2. Lookup rule points from database configuration
+    // 1. Lookup rule points from Firestore configuration
     let points = fallbackPoints;
     let ruleName = reason;
-    const rule = await RewardRule.findOne({ ruleKey, isActive: true });
-    if (rule) {
+    const rule = await RewardRule.findByRuleKey(ruleKey);
+    if (rule && rule.isActive) {
       points = rule.points;
       ruleName = rule.name;
     }
 
-    // 3. Create the Reward transaction
-    const reward = await Reward.create({
-      user: userId,
-      points,
-      reason: reason || ruleName,
-      ruleKey,
-      transaction: transactionId,
-      status: 'AWARDED',
-      verifiedAt: new Date(),
+    // 2. Atomically verify no duplicate reward, insert reward, and increment user balance
+    // Use a deterministic document ID when transactionId is present so duplicates are impossible
+    const rewardRef = transactionId
+      ? db.collection(COLLECTIONS.REWARDS).doc(`${userId}_${transactionId}_${ruleKey}`)
+      : db.collection(COLLECTIONS.REWARDS).doc();
+    const userRef = db.collection(COLLECTIONS.USERS).doc(userId);
+
+    const txResult = await db.runTransaction(async (tx) => {
+      if (transactionId) {
+        const existingSnap = await tx.get(rewardRef);
+        if (existingSnap.exists) {
+          const existing = serializeDoc(existingSnap);
+          if (['AWARDED', 'VERIFIED'].includes(existing.status)) {
+            return { alreadyAwarded: true, reward: existing };
+          }
+        }
+      }
+
+      const userSnap = await tx.get(userRef);
+      const currentPoints = userSnap.exists ? Number(userSnap.data().rewardPoints || 0) : 0;
+      const now = new Date();
+      const rewardData = {
+        user: userId,
+        points,
+        reason: reason || ruleName,
+        ruleKey,
+        transaction: transactionId,
+        status: 'AWARDED',
+        verifiedAt: now,
+        reversalReason: '',
+        reversedBy: null,
+        reversedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      tx.set(rewardRef, rewardData);
+      if (userSnap.exists) {
+        tx.update(userRef, {
+          rewardPoints: FieldValue.increment(points),
+          updatedAt: now,
+        });
+      }
+
+      return {
+        alreadyAwarded: false,
+        reward: { ...rewardData, _id: rewardRef.id, id: rewardRef.id },
+        newBalance: currentPoints + points,
+      };
     });
 
-    // 4. Atomically increment user's reward points
-    const updatedUser = await User.findByIdAndUpdate(
-      userId,
-      { $inc: { rewardPoints: points } },
-      { new: true }
-    );
+    if (txResult.alreadyAwarded) {
+      return {
+        success: false,
+        alreadyAwarded: true,
+        reward: txResult.reward,
+        message: 'Reward points have already been granted for this activity.',
+      };
+    }
 
-    // 5. Notify the user
+    // 3. Notify the user
     await createNotification({
       userId,
       title: '🌟 Reward Points Earned!',
       type: 'REWARD_AWARDED',
-      message: `You earned +${points} reward points for: ${reason || ruleName}. Current balance: ${updatedUser?.rewardPoints || points} pts.`,
+      message: `You earned +${points} reward points for: ${reason || ruleName}. Current balance: ${txResult.newBalance} pts.`,
       data: {
-        rewardId: reward._id,
+        rewardId: txResult.reward._id,
         transactionId,
         points,
       },
     });
 
-    // 6. Check for milestone achievement (e.g. total 50, 100, 200 points or 5 redistributions)
+    // 4. Check for milestone achievement
     await checkAndAwardMilestone(userId);
 
     return {
       success: true,
-      reward,
+      reward: txResult.reward,
       pointsAwarded: points,
-      newBalance: updatedUser?.rewardPoints,
+      newBalance: txResult.newBalance,
     };
   } catch (error) {
     console.error('Error awarding points:', error);
@@ -93,26 +124,43 @@ const awardPoints = async ({
  */
 const checkAndAwardMilestone = async (userId) => {
   try {
+    const db = getDb();
     const user = await User.findById(userId);
     if (!user) return;
 
-    // Check if user has passed 100 points and hasn't received CENTURY_MILESTONE yet
-    if (user.rewardPoints >= 100) {
-      const alreadyEarned = await Reward.findOne({
-        user: userId,
-        ruleKey: 'CENTURY_MILESTONE',
-      });
-      if (!alreadyEarned) {
-        const milestoneRule = await RewardRule.findOne({ ruleKey: 'MILESTONE_100', isActive: true });
-        const bonus = milestoneRule?.points || 25;
-        await Reward.create({
+    if ((user.rewardPoints || 0) >= 100) {
+      const milestoneDocId = `${userId}_CENTURY_MILESTONE`;
+      const rewardRef = db.collection(COLLECTIONS.REWARDS).doc(milestoneDocId);
+      const userRef = db.collection(COLLECTIONS.USERS).doc(userId);
+      const milestoneRule = await RewardRule.findByRuleKey('MILESTONE_100');
+      const bonus = milestoneRule && milestoneRule.isActive ? milestoneRule.points : 25;
+
+      const awarded = await db.runTransaction(async (tx) => {
+        const existingSnap = await tx.get(rewardRef);
+        if (existingSnap.exists) return false;
+        const now = new Date();
+        tx.set(rewardRef, {
           user: userId,
           points: bonus,
           reason: 'Achievement Unlocked: Century Impact Milestone (100+ Total Points)',
           ruleKey: 'CENTURY_MILESTONE',
+          transaction: null,
           status: 'AWARDED',
+          verifiedAt: now,
+          reversalReason: '',
+          reversedBy: null,
+          reversedAt: null,
+          createdAt: now,
+          updatedAt: now,
         });
-        await User.findByIdAndUpdate(userId, { $inc: { rewardPoints: bonus } });
+        tx.update(userRef, {
+          rewardPoints: FieldValue.increment(bonus),
+          updatedAt: now,
+        });
+        return true;
+      });
+
+      if (awarded) {
         await createNotification({
           userId,
           title: '🏆 Achievement Unlocked: Century Milestone!',
@@ -127,34 +175,65 @@ const checkAndAwardMilestone = async (userId) => {
 };
 
 /**
- * Admin reward reversal with audited reason
+ * Admin reward reversal with audited reason (atomic transaction)
  */
 const reverseReward = async ({ rewardId, adminId, reason }) => {
-  const reward = await Reward.findById(rewardId);
-  if (!reward) {
-    throw new Error('Reward record not found');
-  }
+  const db = getDb();
+  const rewardRef = db.collection(COLLECTIONS.REWARDS).doc(rewardId);
 
-  if (reward.status === 'REVERSED') {
-    throw new Error('This reward has already been reversed');
-  }
+  const { reward, userId, newTotal } = await db.runTransaction(async (tx) => {
+    const rewardSnap = await tx.get(rewardRef);
+    if (!rewardSnap.exists) {
+      const err = new Error('Reward record not found');
+      err.statusCode = 404;
+      throw err;
+    }
 
-  reward.status = 'REVERSED';
-  reward.reversalReason = reason || 'Reversed by administrative review';
-  reward.reversedBy = adminId;
-  reward.reversedAt = new Date();
-  await reward.save();
+    const current = serializeDoc(rewardSnap);
+    if (current.status === 'REVERSED') {
+      const err = new Error('This reward has already been reversed');
+      err.statusCode = 400;
+      throw err;
+    }
 
-  // Deduct points from user
-  const user = await User.findById(reward.user);
-  if (user) {
-    const newTotal = Math.max(0, (user.rewardPoints || 0) - reward.points);
-    user.rewardPoints = newTotal;
-    await user.save();
+    const now = new Date();
+    const reversalReason = reason || 'Reversed by administrative review';
+    tx.update(rewardRef, {
+      status: 'REVERSED',
+      reversalReason,
+      reversedBy: adminId,
+      reversedAt: now,
+      updatedAt: now,
+    });
 
-    // Notify user
+    const userRef = db.collection(COLLECTIONS.USERS).doc(current.user);
+    const userSnap = await tx.get(userRef);
+    let updatedBalance = null;
+    if (userSnap.exists) {
+      const currentPoints = Number(userSnap.data().rewardPoints || 0);
+      updatedBalance = Math.max(0, currentPoints - Number(current.points || 0));
+      tx.update(userRef, {
+        rewardPoints: updatedBalance,
+        updatedAt: now,
+      });
+    }
+
+    return {
+      reward: {
+        ...current,
+        status: 'REVERSED',
+        reversalReason,
+        reversedBy: adminId,
+        reversedAt: now,
+      },
+      userId: userSnap.exists ? current.user : null,
+      newTotal: updatedBalance,
+    };
+  });
+
+  if (userId) {
     await createNotification({
-      userId: user._id,
+      userId,
       title: 'Reward Adjustment Notice',
       type: 'REWARD_REVERSED',
       message: `A previous reward of ${reward.points} points was adjusted by an administrator: ${reward.reversalReason}. Current balance: ${newTotal} pts.`,
@@ -168,4 +247,5 @@ const reverseReward = async ({ rewardId, adminId, reason }) => {
 module.exports = {
   awardPoints,
   reverseReward,
+  stripSensitiveUserFields,
 };

@@ -1,4 +1,5 @@
 const { body, validationResult } = require('express-validator');
+const { isValidId } = require('../config/firestoreHelpers');
 
 // Result validation handler middleware
 const validate = (req, res, next) => {
@@ -67,7 +68,10 @@ const foodListingValidation = [
 ];
 
 const foodRequestValidation = [
-  body('listingId').isMongoId().withMessage('Valid listing ID is required'),
+  body('listingId')
+    .trim()
+    .custom((val) => isValidId(val))
+    .withMessage('Valid listing ID is required'),
   body('requestedQuantity')
     .isFloat({ min: 1 })
     .withMessage('Requested quantity must be at least 1'),

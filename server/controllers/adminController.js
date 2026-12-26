@@ -6,6 +6,14 @@ const Reward = require('../models/Reward');
 const RewardRule = require('../models/RewardRule');
 const AdminLog = require('../models/AdminLog');
 const SystemSetting = require('../models/SystemSetting');
+const {
+  COLLECTIONS,
+  toDate,
+  populateField,
+  matchesSearch,
+  sortDocs,
+  paginateDocs,
+} = require('../config/firestoreHelpers');
 const { logAdminAction } = require('../services/auditService');
 const { reverseReward } = require('../services/rewardService');
 
@@ -14,70 +22,86 @@ const { reverseReward } = require('../services/rewardService');
 // @access  Private (Admin)
 const getAdminDashboard = async (req, res, next) => {
   try {
-    const totalUsers = await User.countDocuments();
-    const totalDonors = await User.countDocuments({ role: 'donor' });
-    const totalRecipients = await User.countDocuments({ role: 'recipient' });
-    const activeVolunteers = await User.countDocuments({ role: 'volunteer', status: 'active' });
-
-    const activeListings = await FoodListing.countDocuments({ status: { $in: ['AVAILABLE', 'REQUESTED'] } });
-    const pendingRequests = await FoodRequest.countDocuments({ status: 'PENDING' });
-    const completedRedistributions = await Redistribution.countDocuments({ status: 'COMPLETED' });
-
-    // Aggregate total quantity redistributed
-    const quantityAgg = await Redistribution.aggregate([
-      { $match: { status: 'COMPLETED' } },
-      { $group: { _id: null, totalQty: { $sum: '$quantity' } } },
+    const [users, listings, requests, redistributions, rewards] = await Promise.all([
+      User.findAll(),
+      FoodListing.findAll(),
+      FoodRequest.findAll(),
+      Redistribution.findAll(),
+      Reward.findAll(),
     ]);
-    const totalFoodRedistributed = quantityAgg.length > 0 ? quantityAgg[0].totalQty : 0;
 
-    // Aggregate total reward points awarded
-    const rewardAgg = await Reward.aggregate([
-      { $match: { status: 'AWARDED' } },
-      { $group: { _id: null, totalPoints: { $sum: '$points' } } },
-    ]);
-    const totalRewardPoints = rewardAgg.length > 0 ? rewardAgg[0].totalPoints : 0;
+    const totalUsers = users.length;
+    const totalDonors = users.filter((u) => u.role === 'donor').length;
+    const totalRecipients = users.filter((u) => u.role === 'recipient').length;
+    const activeVolunteers = users.filter((u) => u.role === 'volunteer' && u.status === 'active').length;
+
+    const activeListings = listings.filter((l) => ['AVAILABLE', 'REQUESTED'].includes(l.status)).length;
+    const pendingRequests = requests.filter((r) => r.status === 'PENDING').length;
+    const completedRedistributionsList = redistributions.filter((r) => r.status === 'COMPLETED');
+    const completedRedistributions = completedRedistributionsList.length;
+
+    const totalFoodRedistributed = completedRedistributionsList.reduce(
+      (sum, r) => sum + Number(r.quantity || 0),
+      0
+    );
+
+    const totalRewardPoints = rewards
+      .filter((r) => r.status === 'AWARDED')
+      .reduce((sum, r) => sum + Number(r.points || 0), 0);
 
     // Category breakdown
-    const categoryStats = await FoodListing.aggregate([
-      { $group: { _id: '$category', count: { $sum: 1 }, totalQuantity: { $sum: '$quantity' } } },
-      { $project: { category: '$_id', count: 1, totalQuantity: 1, _id: 0 } },
-    ]);
+    const categoryMap = new Map();
+    for (const item of listings) {
+      const key = item.category || 'Other';
+      const current = categoryMap.get(key) || { category: key, count: 0, totalQuantity: 0 };
+      current.count += 1;
+      current.totalQuantity += Number(item.quantity || 0);
+      categoryMap.set(key, current);
+    }
+    const categoryStats = Array.from(categoryMap.values());
 
     // Request status distribution
-    const requestStatusStats = await FoodRequest.aggregate([
-      { $group: { _id: '$status', count: { $sum: 1 } } },
-      { $project: { status: '$_id', count: 1, _id: 0 } },
-    ]);
+    const requestStatusMap = new Map();
+    for (const reqItem of requests) {
+      const key = reqItem.status || 'PENDING';
+      requestStatusMap.set(key, (requestStatusMap.get(key) || 0) + 1);
+    }
+    const requestStatusStats = Array.from(requestStatusMap.entries()).map(([status, count]) => ({
+      status,
+      count,
+    }));
 
-    // Redistribution status comparison (completed vs cancelled vs active)
-    const redistributionStatusStats = await Redistribution.aggregate([
-      { $group: { _id: '$status', count: { $sum: 1 } } },
-      { $project: { status: '$_id', count: 1, _id: 0 } },
-    ]);
+    // Redistribution status comparison
+    const redistributionStatusMap = new Map();
+    for (const r of redistributions) {
+      const key = r.status || 'SCHEDULED';
+      redistributionStatusMap.set(key, (redistributionStatusMap.get(key) || 0) + 1);
+    }
+    const redistributionStatusStats = Array.from(redistributionStatusMap.entries()).map(
+      ([status, count]) => ({ status, count })
+    );
 
     // Monthly redistribution activity (last 6 months)
-    const monthlyRedistributions = await Redistribution.aggregate([
-      {
-        $group: {
-          _id: {
-            year: { $year: '$createdAt' },
-            month: { $month: '$createdAt' },
-          },
-          count: { $sum: 1 },
-          quantity: { $sum: '$quantity' },
-        },
-      },
-      { $sort: { '_id.year': 1, '_id.month': 1 } },
-      { $limit: 6 },
-    ]);
-
-    // Format monthly data
+    const monthlyMap = new Map();
+    for (const r of redistributions) {
+      const d = toDate(r.createdAt) || new Date();
+      const year = d.getFullYear();
+      const month = d.getMonth() + 1;
+      const key = `${year}-${String(month).padStart(2, '0')}`;
+      const current = monthlyMap.get(key) || { year, month, count: 0, quantity: 0 };
+      current.count += 1;
+      current.quantity += Number(r.quantity || 0);
+      monthlyMap.set(key, current);
+    }
     const monthNames = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    const formattedMonthly = monthlyRedistributions.map((m) => ({
-      name: `${monthNames[m._id.month]} ${m._id.year}`,
-      redistributions: m.count,
-      quantity: m.quantity,
-    }));
+    const formattedMonthly = Array.from(monthlyMap.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .slice(-6)
+      .map(([, m]) => ({
+        name: `${monthNames[m.month]} ${m.year}`,
+        redistributions: m.count,
+        quantity: m.quantity,
+      }));
 
     res.json({
       success: true,
@@ -109,33 +133,32 @@ const getAdminDashboard = async (req, res, next) => {
 // @access  Private (Admin)
 const getAdminAnalytics = async (req, res, next) => {
   try {
-    const totalRequests = await FoodRequest.countDocuments();
-    const completedRequests = await FoodRequest.countDocuments({ status: 'COMPLETED' });
+    const [requests, users, redistributions] = await Promise.all([
+      FoodRequest.findAll(),
+      User.findAll(),
+      Redistribution.findAll(),
+    ]);
+
+    const totalRequests = requests.length;
+    const completedRequests = requests.filter((r) => r.status === 'COMPLETED').length;
     const completionRate = totalRequests > 0 ? ((completedRequests / totalRequests) * 100).toFixed(1) : 0;
 
-    const activeDonors = await User.countDocuments({ role: 'donor', status: 'active' });
-    const activeRecipients = await User.countDocuments({ role: 'recipient', status: 'active' });
+    const activeDonors = users.filter((u) => u.role === 'donor' && u.status === 'active').length;
+    const activeRecipients = users.filter((u) => u.role === 'recipient' && u.status === 'active').length;
 
-    // Calculate average response time (from requestTime to approvalTime in hours)
-    const approvedRequests = await FoodRequest.find({
-      approvalTime: { $exists: true, $ne: null },
-    }).select('requestTime approvalTime');
-
+    const approvedRequests = requests.filter((r) => r.approvalTime && r.requestTime);
     let avgResponseTimeHours = 'Insufficient data';
     if (approvedRequests.length > 0) {
-      const totalHours = approvedRequests.reduce((acc, req) => {
-        const diff = (new Date(req.approvalTime) - new Date(req.requestTime)) / (1000 * 60 * 60);
+      const totalHours = approvedRequests.reduce((acc, reqItem) => {
+        const diff = (toDate(reqItem.approvalTime) - toDate(reqItem.requestTime)) / (1000 * 60 * 60);
         return acc + (diff > 0 ? diff : 0);
       }, 0);
       avgResponseTimeHours = (totalHours / approvedRequests.length).toFixed(1) + ' hrs';
     }
 
-    // Waste diversion indicator (based on completed quantities in kg/portions)
-    const completedItems = await Redistribution.aggregate([
-      { $match: { status: 'COMPLETED' } },
-      { $group: { _id: null, totalRescued: { $sum: '$quantity' } } },
-    ]);
-    const totalRescuedUnits = completedItems.length > 0 ? completedItems[0].totalRescued : 0;
+    const totalRescuedUnits = redistributions
+      .filter((r) => r.status === 'COMPLETED')
+      .reduce((sum, r) => sum + Number(r.quantity || 0), 0);
     const wasteDiversionKgEst = totalRescuedUnits > 0 ? (totalRescuedUnits * 0.45).toFixed(1) + ' kg' : 'Insufficient data';
 
     res.json({
@@ -162,35 +185,23 @@ const getAdminAnalytics = async (req, res, next) => {
 const getUsers = async (req, res, next) => {
   try {
     const { search, role, status, page = 1, limit = 20 } = req.query;
-    const query = {};
+    let items = await User.findAll();
 
-    if (role && role !== 'ALL') query.role = role;
-    if (status && status !== 'ALL') query.status = status;
+    if (role && role !== 'ALL') items = items.filter((u) => u.role === role);
+    if (status && status !== 'ALL') items = items.filter((u) => u.status === status);
     if (search && search.trim() !== '') {
-      query.$or = [
-        { name: { $regex: search.trim(), $options: 'i' } },
-        { email: { $regex: search.trim(), $options: 'i' } },
-        { organizationName: { $regex: search.trim(), $options: 'i' } },
-      ];
+      items = items.filter((u) => matchesSearch(u, search, ['name', 'email', 'organizationName']));
     }
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 20;
-    const skip = (pageNum - 1) * limitNum;
-
-    const total = await User.countDocuments(query);
-    const users = await User.find(query)
-      .select('-password')
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limitNum);
+    items = sortDocs(items, 'createdAt', 'desc');
+    const { items: users, count, total, page: pageNum, totalPages } = paginateDocs(items, page, limit);
 
     res.json({
       success: true,
-      count: users.length,
+      count,
       total,
       page: pageNum,
-      totalPages: Math.ceil(total / limitNum) || 1,
+      totalPages,
       users,
     });
   } catch (error) {
@@ -213,13 +224,11 @@ const updateUserStatus = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
 
-    // Prevent suspending oneself
-    if (user._id.toString() === req.user.id) {
+    if (user._id === req.user.id) {
       return res.status(400).json({ success: false, message: 'Administrators cannot suspend their own account.' });
     }
 
-    user.status = status;
-    await user.save();
+    const updatedUser = await User.updateById(user._id, { status });
 
     await logAdminAction({
       adminId: req.user.id,
@@ -233,7 +242,7 @@ const updateUserStatus = async (req, res, next) => {
     res.json({
       success: true,
       message: `User account is now ${status}.`,
-      user,
+      user: updatedUser,
     });
   } catch (error) {
     next(error);
@@ -256,8 +265,7 @@ const updateUserRole = async (req, res, next) => {
     }
 
     const oldRole = user.role;
-    user.role = role;
-    await user.save();
+    const updatedUser = await User.updateById(user._id, { role });
 
     await logAdminAction({
       adminId: req.user.id,
@@ -271,7 +279,7 @@ const updateUserRole = async (req, res, next) => {
     res.json({
       success: true,
       message: `User role successfully updated to ${role}.`,
-      user,
+      user: updatedUser,
     });
   } catch (error) {
     next(error);
@@ -284,34 +292,29 @@ const updateUserRole = async (req, res, next) => {
 const getAllListings = async (req, res, next) => {
   try {
     const { search, status, category, page = 1, limit = 20 } = req.query;
-    const query = {};
+    let items = await FoodListing.findAll();
 
-    if (status && status !== 'ALL') query.status = status;
-    if (category && category !== 'ALL') query.category = category;
+    if (status && status !== 'ALL') items = items.filter((l) => l.status === status);
+    if (category && category !== 'ALL') items = items.filter((l) => l.category === category);
     if (search && search.trim() !== '') {
-      query.$or = [
-        { foodName: { $regex: search.trim(), $options: 'i' } },
-        { description: { $regex: search.trim(), $options: 'i' } },
-      ];
+      items = items.filter((l) => matchesSearch(l, search, ['foodName', 'description']));
     }
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 20;
-    const skip = (pageNum - 1) * limitNum;
-
-    const total = await FoodListing.countDocuments(query);
-    const listings = await FoodListing.find(query)
-      .populate('donor', 'name email organizationName phone')
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limitNum);
+    items = sortDocs(items, 'createdAt', 'desc');
+    const { items: pageItems, count, total, page: pageNum, totalPages } = paginateDocs(items, page, limit);
+    const listings = await populateField(pageItems, 'donor', COLLECTIONS.USERS, [
+      'name',
+      'email',
+      'organizationName',
+      'phone',
+    ]);
 
     res.json({
       success: true,
-      count: listings.length,
+      count,
       total,
       page: pageNum,
-      totalPages: Math.ceil(total / limitNum) || 1,
+      totalPages,
       listings,
     });
   } catch (error) {
@@ -319,7 +322,7 @@ const getAllListings = async (req, res, next) => {
   }
 };
 
-// @desc    Admin moderate listing (e.g. cancel inappropriate item)
+// @desc    Admin moderate listing
 // @route   PUT /api/admin/listings/:id/moderate
 // @access  Private (Admin)
 const moderateListing = async (req, res, next) => {
@@ -332,8 +335,7 @@ const moderateListing = async (req, res, next) => {
     }
 
     const oldStatus = listing.status;
-    listing.status = status;
-    await listing.save();
+    const updated = await FoodListing.updateById(listing._id, { status });
 
     await logAdminAction({
       adminId: req.user.id,
@@ -347,7 +349,7 @@ const moderateListing = async (req, res, next) => {
     res.json({
       success: true,
       message: `Listing status updated to ${status}.`,
-      listing,
+      listing: updated,
     });
   } catch (error) {
     next(error);
@@ -360,28 +362,35 @@ const moderateListing = async (req, res, next) => {
 const getAllRequests = async (req, res, next) => {
   try {
     const { status, page = 1, limit = 20 } = req.query;
-    const query = {};
-    if (status && status !== 'ALL') query.status = status;
+    let items = await FoodRequest.findAll(status && status !== 'ALL' ? [['status', '==', status]] : []);
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 20;
-    const skip = (pageNum - 1) * limitNum;
-
-    const total = await FoodRequest.countDocuments(query);
-    const requests = await FoodRequest.find(query)
-      .populate('listing', 'foodName category quantity unit')
-      .populate('recipient', 'name email phone organizationName')
-      .populate('donor', 'name email phone organizationName')
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limitNum);
+    items = sortDocs(items, 'createdAt', 'desc');
+    const { items: pageItems, count, total, page: pageNum, totalPages } = paginateDocs(items, page, limit);
+    let requests = await populateField(pageItems, 'listing', COLLECTIONS.FOOD_LISTINGS, [
+      'foodName',
+      'category',
+      'quantity',
+      'unit',
+    ]);
+    requests = await populateField(requests, 'recipient', COLLECTIONS.USERS, [
+      'name',
+      'email',
+      'phone',
+      'organizationName',
+    ]);
+    requests = await populateField(requests, 'donor', COLLECTIONS.USERS, [
+      'name',
+      'email',
+      'phone',
+      'organizationName',
+    ]);
 
     res.json({
       success: true,
-      count: requests.length,
+      count,
       total,
       page: pageNum,
-      totalPages: Math.ceil(total / limitNum) || 1,
+      totalPages,
       requests,
     });
   } catch (error) {
@@ -395,29 +404,37 @@ const getAllRequests = async (req, res, next) => {
 const getAllRedistributions = async (req, res, next) => {
   try {
     const { status, page = 1, limit = 20 } = req.query;
-    const query = {};
-    if (status && status !== 'ALL') query.status = status;
+    let items = await Redistribution.findAll(status && status !== 'ALL' ? [['status', '==', status]] : []);
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 20;
-    const skip = (pageNum - 1) * limitNum;
-
-    const total = await Redistribution.countDocuments(query);
-    const redistributions = await Redistribution.find(query)
-      .populate('listing', 'foodName category')
-      .populate('donor', 'name email phone')
-      .populate('recipient', 'name email phone organizationName')
-      .populate('volunteer', 'name email phone')
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limitNum);
+    items = sortDocs(items, 'createdAt', 'desc');
+    const { items: pageItems, count, total, page: pageNum, totalPages } = paginateDocs(items, page, limit);
+    let redistributions = await populateField(pageItems, 'listing', COLLECTIONS.FOOD_LISTINGS, [
+      'foodName',
+      'category',
+    ]);
+    redistributions = await populateField(redistributions, 'donor', COLLECTIONS.USERS, [
+      'name',
+      'email',
+      'phone',
+    ]);
+    redistributions = await populateField(redistributions, 'recipient', COLLECTIONS.USERS, [
+      'name',
+      'email',
+      'phone',
+      'organizationName',
+    ]);
+    redistributions = await populateField(redistributions, 'volunteer', COLLECTIONS.USERS, [
+      'name',
+      'email',
+      'phone',
+    ]);
 
     res.json({
       success: true,
-      count: redistributions.length,
+      count,
       total,
       page: pageNum,
-      totalPages: Math.ceil(total / limitNum) || 1,
+      totalPages,
       redistributions,
     });
   } catch (error) {
@@ -430,7 +447,7 @@ const getAllRedistributions = async (req, res, next) => {
 // @access  Private (Admin)
 const getRewardRules = async (req, res, next) => {
   try {
-    const rules = await RewardRule.find().sort({ createdAt: -1 });
+    const rules = sortDocs(await RewardRule.findAll(), 'createdAt', 'desc');
     res.json({ success: true, count: rules.length, rules });
   } catch (error) {
     next(error);
@@ -444,7 +461,7 @@ const createRewardRule = async (req, res, next) => {
   try {
     const { ruleKey, name, description, points, targetRole, isActive } = req.body;
 
-    const exists = await RewardRule.findOne({ ruleKey });
+    const exists = await RewardRule.findByRuleKey(ruleKey);
     if (exists) {
       return res.status(400).json({ success: false, message: 'Rule with this key already exists.' });
     }
@@ -485,24 +502,25 @@ const updateRewardRule = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Reward rule not found' });
     }
 
-    if (name) rule.name = name;
-    if (description !== undefined) rule.description = description;
-    if (points !== undefined) rule.points = Number(points);
-    if (targetRole) rule.targetRole = targetRole;
-    if (isActive !== undefined) rule.isActive = isActive;
+    const updates = {};
+    if (name) updates.name = name;
+    if (description !== undefined) updates.description = description;
+    if (points !== undefined) updates.points = Number(points);
+    if (targetRole) updates.targetRole = targetRole;
+    if (isActive !== undefined) updates.isActive = isActive;
 
-    await rule.save();
+    const updated = await RewardRule.updateById(rule._id, updates);
 
     await logAdminAction({
       adminId: req.user.id,
       action: 'REWARD_RULE_UPDATED',
       targetType: 'RewardRule',
       targetId: rule._id,
-      description: `Updated reward rule ${rule.name} to ${rule.points} pts (Active: ${rule.isActive})`,
+      description: `Updated reward rule ${updated.name} to ${updated.points} pts (Active: ${updated.isActive})`,
       ipAddress: req.ip,
     });
 
-    res.json({ success: true, message: 'Reward rule updated.', rule });
+    res.json({ success: true, message: 'Reward rule updated.', rule: updated });
   } catch (error) {
     next(error);
   }
@@ -519,10 +537,13 @@ const deleteRewardRule = async (req, res, next) => {
     }
 
     if (rule.isSystemDefault) {
-      return res.status(400).json({ success: false, message: 'Cannot delete default system rules. Disable it instead.' });
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot delete default system rules. Disable it instead.',
+      });
     }
 
-    await RewardRule.findByIdAndDelete(req.params.id);
+    await RewardRule.deleteById(rule._id);
 
     await logAdminAction({
       adminId: req.user.id,
@@ -545,27 +566,19 @@ const deleteRewardRule = async (req, res, next) => {
 const getAllRewards = async (req, res, next) => {
   try {
     const { status, page = 1, limit = 20 } = req.query;
-    const query = {};
-    if (status && status !== 'ALL') query.status = status;
+    let items = await Reward.findAll(status && status !== 'ALL' ? [['status', '==', status]] : []);
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 20;
-    const skip = (pageNum - 1) * limitNum;
-
-    const total = await Reward.countDocuments(query);
-    const rewards = await Reward.find(query)
-      .populate('user', 'name email role')
-      .populate('reversedBy', 'name email')
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limitNum);
+    items = sortDocs(items, 'createdAt', 'desc');
+    const { items: pageItems, count, total, page: pageNum, totalPages } = paginateDocs(items, page, limit);
+    let rewards = await populateField(pageItems, 'user', COLLECTIONS.USERS, ['name', 'email', 'role']);
+    rewards = await populateField(rewards, 'reversedBy', COLLECTIONS.USERS, ['name', 'email']);
 
     res.json({
       success: true,
-      count: rewards.length,
+      count,
       total,
       page: pageNum,
-      totalPages: Math.ceil(total / limitNum) || 1,
+      totalPages,
       rewards,
     });
   } catch (error) {
@@ -610,30 +623,22 @@ const reverseRewardTransaction = async (req, res, next) => {
 const getAuditLogs = async (req, res, next) => {
   try {
     const { action, search, page = 1, limit = 25 } = req.query;
-    const query = {};
+    let items = await AdminLog.findAll(action && action !== 'ALL' ? [['action', '==', action]] : []);
 
-    if (action && action !== 'ALL') query.action = action;
     if (search && search.trim() !== '') {
-      query.description = { $regex: search.trim(), $options: 'i' };
+      items = items.filter((l) => matchesSearch(l, search, ['description']));
     }
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 25;
-    const skip = (pageNum - 1) * limitNum;
-
-    const total = await AdminLog.countDocuments(query);
-    const logs = await AdminLog.find(query)
-      .populate('admin', 'name email')
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limitNum);
+    items = sortDocs(items, 'createdAt', 'desc');
+    const { items: pageItems, count, total, page: pageNum, totalPages } = paginateDocs(items, page, limit);
+    const logs = await populateField(pageItems, 'admin', COLLECTIONS.USERS, ['name', 'email']);
 
     res.json({
       success: true,
-      count: logs.length,
+      count,
       total,
       page: pageNum,
-      totalPages: Math.ceil(total / limitNum) || 1,
+      totalPages,
       logs,
     });
   } catch (error) {
@@ -646,9 +651,9 @@ const getAuditLogs = async (req, res, next) => {
 // @access  Private (Admin)
 const getSettings = async (req, res, next) => {
   try {
-    let settings = await SystemSetting.findOne({ key: 'global_config' });
+    let settings = await SystemSetting.getByKey('global_config');
     if (!settings) {
-      settings = await SystemSetting.create({ key: 'global_config' });
+      settings = await SystemSetting.upsert('global_config', {});
     }
     res.json({ success: true, settings });
   } catch (error) {
@@ -663,7 +668,6 @@ const updateSettings = async (req, res, next) => {
   try {
     const { platformName, matchingWeights, allowPublicRegistration, supportEmail } = req.body;
 
-    // Validate matching weights sum to 100
     if (matchingWeights) {
       const sum =
         (Number(matchingWeights.availability) || 0) +
@@ -680,17 +684,13 @@ const updateSettings = async (req, res, next) => {
       }
     }
 
-    let settings = await SystemSetting.findOne({ key: 'global_config' });
-    if (!settings) {
-      settings = new SystemSetting({ key: 'global_config' });
-    }
+    const updates = {};
+    if (platformName) updates.platformName = platformName;
+    if (matchingWeights) updates.matchingWeights = matchingWeights;
+    if (allowPublicRegistration !== undefined) updates.allowPublicRegistration = allowPublicRegistration;
+    if (supportEmail) updates.supportEmail = supportEmail;
 
-    if (platformName) settings.platformName = platformName;
-    if (matchingWeights) settings.matchingWeights = matchingWeights;
-    if (allowPublicRegistration !== undefined) settings.allowPublicRegistration = allowPublicRegistration;
-    if (supportEmail) settings.supportEmail = supportEmail;
-
-    await settings.save();
+    const settings = await SystemSetting.upsert('global_config', updates);
 
     await logAdminAction({
       adminId: req.user.id,

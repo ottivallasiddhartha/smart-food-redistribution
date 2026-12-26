@@ -1,6 +1,13 @@
-const mongoose = require('mongoose');
 const FoodRequest = require('../models/FoodRequest');
 const User = require('../models/User');
+const {
+  COLLECTIONS,
+  isValidId,
+  toDate,
+  populateField,
+  pickFields,
+  sortDocs,
+} = require('../config/firestoreHelpers');
 const { logAdminAction } = require('../services/auditService');
 const {
   DEFAULT_WEEKLY_REQUEST_LIMIT,
@@ -11,36 +18,42 @@ const {
 const getWeeklyRequestManagement = async (req, res, next) => {
   try {
     const week = getIndianWeek();
-    const recipients = await User.find({ role: 'recipient' })
-      .select('name email organizationName organizationType weeklyRequestLimit weeklyRequestUsage')
-      .sort({ organizationName: 1, name: 1 })
-      .lean();
-    const usageCounts = await FoodRequest.aggregate([
-      {
-        $match: {
-          recipient: { $in: recipients.map((recipient) => recipient._id) },
-          requestTime: { $gte: week.weekStart, $lt: week.nextReset },
-        },
-      },
-      { $group: { _id: '$recipient', used: { $sum: 1 } } },
+    const recipients = await User.findAll([['role', '==', 'recipient']]);
+    const sortedRecipients = [...recipients].sort((a, b) => {
+      const orgCmp = (a.organizationName || '').localeCompare(b.organizationName || '');
+      if (orgCmp !== 0) return orgCmp;
+      return (a.name || '').localeCompare(b.name || '');
+    });
+
+    const recipientIdSet = new Set(sortedRecipients.map((r) => r._id));
+    const allRequests = await FoodRequest.findAll();
+
+    const filteredRequests = allRequests.filter((r) => {
+      const rt = toDate(r.requestTime);
+      return recipientIdSet.has(r.recipient) && rt && rt >= week.weekStart && rt < week.nextReset;
+    });
+
+    const counts = new Map();
+    for (const r of filteredRequests) {
+      counts.set(r.recipient, (counts.get(r.recipient) || 0) + 1);
+    }
+
+    let weeklyRequests = filteredRequests.map((r) =>
+      pickFields(r, ['recipient', 'listing', 'status', 'requestedQuantity', 'requestTime', 'rejectionReason'])
+    );
+    weeklyRequests = sortDocs(weeklyRequests, 'requestTime', 'desc');
+    weeklyRequests = await populateField(weeklyRequests, 'listing', COLLECTIONS.FOOD_LISTINGS, ['foodName', 'unit']);
+    weeklyRequests = await populateField(weeklyRequests, 'recipient', COLLECTIONS.USERS, [
+      'name',
+      'email',
+      'organizationName',
     ]);
-    const weeklyRequests = await FoodRequest.find({
-      recipient: { $in: recipients.map((recipient) => recipient._id) },
-      requestTime: { $gte: week.weekStart, $lt: week.nextReset },
-    })
-      .select('recipient listing status requestedQuantity requestTime rejectionReason')
-      .populate('listing', 'foodName unit')
-      .populate('recipient', 'name email organizationName')
-      .sort({ requestTime: -1 })
-      .lean();
 
-    const counts = new Map(usageCounts.map((entry) => [entry._id.toString(), entry.used]));
-
-    const entries = recipients.map((recipient) => {
+    const entries = sortedRecipients.map((recipient) => {
       const fallbackLimit = Number.isInteger(recipient.weeklyRequestLimit)
         ? recipient.weeklyRequestLimit
         : DEFAULT_WEEKLY_REQUEST_LIMIT;
-      const used = counts.get(recipient._id.toString()) || 0;
+      const used = counts.get(recipient._id) || 0;
       return {
         id: recipient._id,
         name: recipient.name,
@@ -79,18 +92,16 @@ const updateRecipientWeeklyRequestLimit = async (req, res, next) => {
         message: 'Weekly request limit must be a whole number between 0 and 1000.',
       });
     }
-    if (!mongoose.isValidObjectId(req.params.id)) {
+    if (!isValidId(req.params.id)) {
       return res.status(400).json({ success: false, message: 'Valid recipient ID is required.' });
     }
 
-    const recipient = await User.findOneAndUpdate(
-      { _id: req.params.id, role: 'recipient' },
-      { $set: { weeklyRequestLimit: limit } },
-      { new: true, runValidators: true }
-    ).select('name email organizationName weeklyRequestLimit weeklyRequestUsage');
-    if (!recipient) {
+    const existing = await User.findById(req.params.id);
+    if (!existing || existing.role !== 'recipient') {
       return res.status(404).json({ success: false, message: 'Recipient not found.' });
     }
+
+    const recipient = await User.updateById(existing._id, { weeklyRequestLimit: limit });
 
     await logAdminAction({
       adminId: req.user.id,

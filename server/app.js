@@ -4,6 +4,7 @@ const helmet = require('helmet');
 const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
 const errorHandler = require('./middleware/errorHandler');
+const { getDbInfo } = require('./config/db');
 
 // Route imports
 const authRoutes = require('./routes/authRoutes');
@@ -26,10 +27,20 @@ app.use(
   })
 );
 
-// Enable CORS
+// Enable CORS (supports single or comma-separated CLIENT_URL origins)
+const allowedOrigins = (process.env.CLIENT_URL || 'http://localhost:5173')
+  .split(',')
+  .map((o) => o.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
 app.use(
   cors({
-    origin: process.env.CLIENT_URL || 'http://localhost:5173',
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
     credentials: true,
   })
 );
@@ -46,7 +57,7 @@ if (process.env.NODE_ENV !== 'test') {
 // Rate limiting for auth endpoints (prevents brute-force)
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100, // Limit each IP to 100 requests per windowMs
+  max: 100,
   standardHeaders: true,
   legacyHeaders: false,
   message: {
@@ -63,6 +74,7 @@ app.get('/api/health', (req, res) => {
     status: 'healthy',
     timestamp: new Date().toISOString(),
     service: 'Smart Food Redistribution & Reward API',
+    database: getDbInfo(),
   });
 });
 

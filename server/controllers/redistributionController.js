@@ -1,3 +1,11 @@
+const { getDb } = require('../config/firebase');
+const {
+  COLLECTIONS,
+  serializeDoc,
+  populateField,
+  sortDocs,
+  createAppError,
+} = require('../config/firestoreHelpers');
 const Redistribution = require('../models/Redistribution');
 const FoodListing = require('../models/FoodListing');
 const FoodRequest = require('../models/FoodRequest');
@@ -10,34 +18,60 @@ const { createNotification } = require('../services/notificationService');
 const getRedistributions = async (req, res, next) => {
   try {
     const { status, availableForVolunteer } = req.query;
-    const query = {};
-
-    if (status && status !== 'ALL') {
-      query.status = status;
-    }
+    const whereClauses = [];
 
     if (req.user.role === 'donor') {
-      query.donor = req.user.id;
+      whereClauses.push(['donor', '==', req.user.id]);
     } else if (req.user.role === 'recipient') {
-      query.recipient = req.user.id;
+      whereClauses.push(['recipient', '==', req.user.id]);
     } else if (req.user.role === 'volunteer') {
       if (availableForVolunteer === 'true') {
-        // Unassigned scheduled tasks
-        query.volunteer = null;
-        query.status = 'SCHEDULED';
+        whereClauses.push(['status', '==', 'SCHEDULED']);
       } else {
-        // Assigned to this volunteer
-        query.volunteer = req.user.id;
+        whereClauses.push(['volunteer', '==', req.user.id]);
       }
+    } else if (status && status !== 'ALL') {
+      whereClauses.push(['status', '==', status]);
     }
-    // Admin sees all
 
-    const redistributions = await Redistribution.find(query)
-      .populate('listing', 'foodName category image pickupLocation unit quantity')
-      .populate('donor', 'name organizationName phone email address')
-      .populate('recipient', 'name organizationName phone email address')
-      .populate('volunteer', 'name phone email')
-      .sort({ createdAt: -1 });
+    let redistributions = await Redistribution.findAll(whereClauses);
+
+    if (req.user.role === 'volunteer' && availableForVolunteer === 'true') {
+      redistributions = redistributions.filter((r) => !r.volunteer);
+    }
+
+    if (status && status !== 'ALL') {
+      redistributions = redistributions.filter((r) => r.status === status);
+    }
+
+    redistributions = sortDocs(redistributions, 'createdAt', 'desc');
+    redistributions = await populateField(redistributions, 'listing', COLLECTIONS.FOOD_LISTINGS, [
+      'foodName',
+      'category',
+      'image',
+      'pickupLocation',
+      'unit',
+      'quantity',
+    ]);
+    redistributions = await populateField(redistributions, 'donor', COLLECTIONS.USERS, [
+      'name',
+      'organizationName',
+      'phone',
+      'email',
+      'address',
+    ]);
+    redistributions = await populateField(redistributions, 'recipient', COLLECTIONS.USERS, [
+      'name',
+      'organizationName',
+      'phone',
+      'email',
+      'address',
+    ]);
+    redistributions = await populateField(redistributions, 'volunteer', COLLECTIONS.USERS, [
+      'name',
+      'phone',
+      'email',
+    ]);
 
     res.json({
       success: true,
@@ -54,21 +88,40 @@ const getRedistributions = async (req, res, next) => {
 // @access  Private
 const getRedistributionById = async (req, res, next) => {
   try {
-    const redistribution = await Redistribution.findById(req.params.id)
-      .populate('listing')
-      .populate('donor', 'name organizationName phone email address')
-      .populate('recipient', 'name organizationName phone email address')
-      .populate('volunteer', 'name phone email');
+    let redistribution = await Redistribution.findById(req.params.id);
 
     if (!redistribution) {
       return res.status(404).json({ success: false, message: 'Redistribution transaction not found.' });
     }
 
+    redistribution = await populateField(redistribution, 'listing', COLLECTIONS.FOOD_LISTINGS);
+    redistribution = await populateField(redistribution, 'donor', COLLECTIONS.USERS, [
+      'name',
+      'organizationName',
+      'phone',
+      'email',
+      'address',
+    ]);
+    redistribution = await populateField(redistribution, 'recipient', COLLECTIONS.USERS, [
+      'name',
+      'organizationName',
+      'phone',
+      'email',
+      'address',
+    ]);
+    redistribution = await populateField(redistribution, 'volunteer', COLLECTIONS.USERS, [
+      'name',
+      'phone',
+      'email',
+    ]);
+
+    const donorId = redistribution.donor?._id || redistribution.donor;
+    const recipientId = redistribution.recipient?._id || redistribution.recipient;
     const isAuthorized =
       req.user.role === 'admin' ||
       req.user.role === 'volunteer' ||
-      req.user.id === redistribution.donor._id.toString() ||
-      req.user.id === redistribution.recipient._id.toString();
+      req.user.id === donorId ||
+      req.user.id === recipientId;
 
     if (!isAuthorized) {
       return res.status(403).json({ success: false, message: 'Unauthorized to view this transaction.' });
@@ -88,21 +141,27 @@ const getRedistributionById = async (req, res, next) => {
 // @access  Private (Volunteer, Admin)
 const acceptTask = async (req, res, next) => {
   try {
-    const redistribution = await Redistribution.findById(req.params.id);
+    const db = getDb();
+    const ref = db.collection(COLLECTIONS.REDISTRIBUTIONS).doc(req.params.id);
 
-    if (!redistribution) {
-      return res.status(404).json({ success: false, message: 'Redistribution not found.' });
-    }
+    const redistribution = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) {
+        throw createAppError('Redistribution not found.', 404);
+      }
+      const current = serializeDoc(snap);
+      if (current.volunteer) {
+        throw createAppError('This task has already been claimed by another volunteer.', 400);
+      }
+      const updates = {
+        volunteer: req.user.id,
+        status: 'PICKUP_PENDING',
+        updatedAt: new Date(),
+      };
+      tx.update(ref, updates);
+      return { ...current, ...updates };
+    });
 
-    if (redistribution.volunteer) {
-      return res.status(400).json({ success: false, message: 'This task has already been claimed by another volunteer.' });
-    }
-
-    redistribution.volunteer = req.user.id;
-    redistribution.status = 'PICKUP_PENDING';
-    await redistribution.save();
-
-    // Notify donor and recipient
     await createNotification({
       userId: redistribution.donor,
       title: 'Volunteer Assigned',
@@ -126,15 +185,15 @@ const acceptTask = async (req, res, next) => {
 // @access  Private (Recipient, Volunteer, Admin)
 const confirmCollection = async (req, res, next) => {
   try {
-    const { verificationCode, notes } = req.body;
+    const { notes } = req.body;
     const redistribution = await Redistribution.findById(req.params.id);
 
     if (!redistribution) {
       return res.status(404).json({ success: false, message: 'Redistribution transaction not found.' });
     }
 
-    const isRecipient = req.user.id === redistribution.recipient.toString();
-    const isVolunteer = redistribution.volunteer && req.user.id === redistribution.volunteer.toString();
+    const isRecipient = req.user.id === redistribution.recipient;
+    const isVolunteer = redistribution.volunteer && req.user.id === redistribution.volunteer;
     const isAdmin = req.user.role === 'admin';
 
     if (!isRecipient && !isVolunteer && !isAdmin) {
@@ -148,24 +207,18 @@ const confirmCollection = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'This transaction is already completed.' });
     }
 
-    if (isRecipient || isAdmin) {
-      redistribution.recipientConfirmed = true;
-    }
-    if (isVolunteer) {
-      redistribution.volunteerConfirmed = true;
-    }
+    const updates = { status: 'COLLECTED' };
+    if (isRecipient || isAdmin) updates.recipientConfirmed = true;
+    if (isVolunteer) updates.volunteerConfirmed = true;
+    if (notes) updates.verificationNotes = notes;
 
-    redistribution.status = 'COLLECTED';
-    if (notes) redistribution.verificationNotes = notes;
-    await redistribution.save();
+    const updated = await Redistribution.updateById(redistribution._id, updates);
 
-    // Update request state
-    await FoodRequest.findByIdAndUpdate(redistribution.request, {
+    await FoodRequest.updateById(redistribution.request, {
       status: 'COLLECTED',
       collectionTime: new Date(),
     });
 
-    // Notify donor that collection has occurred
     await createNotification({
       userId: redistribution.donor,
       title: '📦 Food Collected by Recipient',
@@ -177,7 +230,7 @@ const confirmCollection = async (req, res, next) => {
     res.json({
       success: true,
       message: 'Food collection confirmed successfully.',
-      redistribution,
+      redistribution: updated,
     });
   } catch (error) {
     next(error);
@@ -190,63 +243,57 @@ const confirmCollection = async (req, res, next) => {
 const confirmHandover = async (req, res, next) => {
   try {
     const { notes } = req.body;
-    const redistribution = await Redistribution.findById(req.params.id)
-      .populate('listing')
-      .populate('donor', 'name email')
-      .populate('recipient', 'name email');
+    const db = getDb();
+    const ref = db.collection(COLLECTIONS.REDISTRIBUTIONS).doc(req.params.id);
 
-    if (!redistribution) {
-      return res.status(404).json({ success: false, message: 'Redistribution transaction not found.' });
-    }
+    const redistribution = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) {
+        throw createAppError('Redistribution transaction not found.', 404);
+      }
+      const current = serializeDoc(snap);
 
-    const isDonor = req.user.id === redistribution.donor._id.toString();
-    const isAdmin = req.user.role === 'admin';
+      const isDonor = req.user.id === current.donor;
+      const isAdmin = req.user.role === 'admin';
+      if (!isDonor && !isAdmin) {
+        throw createAppError('Only the donor or admin can confirm handover completion.', 403);
+      }
 
-    if (!isDonor && !isAdmin) {
-      return res.status(403).json({
-        success: false,
-        message: 'Only the donor or admin can confirm handover completion.',
-      });
-    }
+      if (current.status === 'COMPLETED') {
+        throw createAppError('This redistribution transaction has already been completed.', 400);
+      }
 
-    if (redistribution.status === 'COMPLETED') {
-      return res.status(400).json({
-        success: false,
-        message: 'This redistribution transaction has already been completed.',
-      });
-    }
+      const now = new Date();
+      const updates = {
+        donorConfirmed: true,
+        status: 'COMPLETED',
+        handoverTime: now,
+        updatedAt: now,
+      };
+      if (notes) updates.verificationNotes = notes;
+      tx.update(ref, updates);
 
-    // Mark completed
-    redistribution.donorConfirmed = true;
-    redistribution.status = 'COMPLETED';
-    redistribution.handoverTime = new Date();
-    if (notes) redistribution.verificationNotes = notes;
-    await redistribution.save();
+      return { ...current, ...updates };
+    });
 
-    // Update FoodRequest
-    await FoodRequest.findByIdAndUpdate(redistribution.request, {
+    const listing = await FoodListing.findById(redistribution.listing);
+
+    await FoodRequest.updateById(redistribution.request, {
       status: 'COMPLETED',
       completionTime: new Date(),
     });
 
-    // Update FoodListing if remaining quantity is 0
-    if (redistribution.listing && redistribution.listing.remainingQuantity <= 0) {
-      await FoodListing.findByIdAndUpdate(redistribution.listing._id, {
-        status: 'COMPLETED',
-      });
+    if (listing && listing.remainingQuantity <= 0) {
+      await FoodListing.updateById(listing._id, { status: 'COMPLETED' });
     }
 
-    // ============================================
-    // AWARD REWARDS VIA REWARD SERVICE
-    // ============================================
     const rewardResults = [];
 
-    // 1. Award Donor Points (e.g. 10 pts default or configured in DB)
     try {
       const donorReward = await awardPoints({
-        userId: redistribution.donor._id,
+        userId: redistribution.donor,
         ruleKey: 'COMPLETED_DONATION',
-        reason: `Completed surplus food donation (${redistribution.quantity} ${redistribution.unit} of ${redistribution.listing?.foodName || 'Food'})`,
+        reason: `Completed surplus food donation (${redistribution.quantity} ${redistribution.unit} of ${listing?.foodName || 'Food'})`,
         transactionId: redistribution._id,
         fallbackPoints: 10,
       });
@@ -255,10 +302,9 @@ const confirmHandover = async (req, res, next) => {
       console.error('Error awarding donor points:', rErr.message);
     }
 
-    // 2. Award Recipient Points (e.g. 10 pts)
     try {
       const recipientReward = await awardPoints({
-        userId: redistribution.recipient._id,
+        userId: redistribution.recipient,
         ruleKey: 'SUCCESSFUL_REDISTRIBUTION',
         reason: `Verified food receipt and rescue (${redistribution.quantity} ${redistribution.unit})`,
         transactionId: redistribution._id,
@@ -269,13 +315,12 @@ const confirmHandover = async (req, res, next) => {
       console.error('Error awarding recipient points:', rErr.message);
     }
 
-    // 3. Award Volunteer Points if assigned (e.g. 5 pts)
     if (redistribution.volunteer) {
       try {
         const volunteerReward = await awardPoints({
           userId: redistribution.volunteer,
           ruleKey: 'VOLUNTEER_SUPPORT',
-          reason: `Assisted surplus food handover coordination`,
+          reason: 'Assisted surplus food handover coordination',
           transactionId: redistribution._id,
           fallbackPoints: 5,
         });
@@ -285,12 +330,11 @@ const confirmHandover = async (req, res, next) => {
       }
     }
 
-    // Notify all parties of completed transaction
     await createNotification({
-      userId: redistribution.recipient._id,
+      userId: redistribution.recipient,
       title: '🎉 Redistribution Completed!',
       type: 'HANDOVER_COMPLETED',
-      message: `The handover for ${redistribution.listing?.foodName || 'food'} is officially completed. Impact points have been awarded!`,
+      message: `The handover for ${listing?.foodName || 'food'} is officially completed. Impact points have been awarded!`,
       data: { transactionId: redistribution._id },
     });
 

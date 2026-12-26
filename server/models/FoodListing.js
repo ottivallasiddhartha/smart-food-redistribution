@@ -1,142 +1,113 @@
-const mongoose = require('mongoose');
+const { getDb } = require('../config/firebase');
+const {
+  COLLECTIONS,
+  isValidId,
+  toDate,
+  serializeDoc,
+  getAllDocs,
+  deleteCollection,
+} = require('../config/firestoreHelpers');
 
-const foodListingSchema = new mongoose.Schema(
-  {
-    donor: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: 'User',
-      required: true,
-      index: true,
-    },
-    foodName: {
-      type: String,
-      required: [true, 'Food name is required'],
-      trim: true,
-      maxlength: 120,
-    },
-    category: {
-      type: String,
-      required: [true, 'Food category is required'],
-      enum: [
-        'Cooked Meals',
-        'Rice',
-        'Vegetables',
-        'Fruits',
-        'Bakery',
-        'Packaged Food',
-        'Groceries',
-        'Other',
-      ],
-    },
-    description: {
-      type: String,
-      trim: true,
-      maxlength: 1000,
-      default: '',
-    },
-    quantity: {
-      type: Number,
-      required: [true, 'Quantity is required'],
-      min: [1, 'Quantity must be at least 1'],
-    },
-    remainingQuantity: {
-      type: Number,
-      min: 0,
-    },
-    unit: {
-      type: String,
-      required: [true, 'Measurement unit is required'],
-      enum: ['Meals', 'kg', 'Portions', 'Boxes', 'Packets', 'Liters'],
-    },
-    preparationDateTime: {
-      type: Date,
-      default: Date.now,
-    },
-    availableFrom: {
-      type: Date,
-      required: [true, 'Available from date/time is required'],
-      default: Date.now,
-    },
-    availableUntil: {
-      type: Date,
-      required: [true, 'Available until date/time is required'],
-      index: true,
-    },
+const COLLECTION = COLLECTIONS.FOOD_LISTINGS;
+
+const create = async (input) => {
+  const now = new Date();
+  const quantity = Number(input.quantity);
+  const availableUntil = toDate(input.availableUntil);
+  let status = input.status || 'AVAILABLE';
+  if (availableUntil && now > availableUntil && status === 'AVAILABLE') {
+    status = 'EXPIRED';
+  }
+
+  const data = {
+    donor: input.donor,
+    foodName: String(input.foodName || '').trim().slice(0, 120),
+    category: input.category,
+    description: String(input.description || '').trim().slice(0, 1000),
+    quantity,
+    remainingQuantity: input.remainingQuantity !== undefined ? Number(input.remainingQuantity) : quantity,
+    unit: input.unit,
+    preparationDateTime: toDate(input.preparationDateTime) || now,
+    availableFrom: toDate(input.availableFrom) || now,
+    availableUntil,
     pickupLocation: {
-      address: { type: String, required: true },
-      city: { type: String, default: 'Metropolis' },
-      state: { type: String, default: 'State' },
-      zip: { type: String, default: '' },
-      instructions: { type: String, default: '' },
+      address: input.pickupLocation?.address || 'Community Center',
+      city: input.pickupLocation?.city || 'Metropolis',
+      state: input.pickupLocation?.state || 'State',
+      zip: input.pickupLocation?.zip || '',
+      instructions: input.pickupLocation?.instructions || '',
       coordinates: {
-        lat: { type: Number, default: 28.6139 },
-        lng: { type: Number, default: 77.2090 },
+        lat: Number(input.pickupLocation?.coordinates?.lat) || 28.6139,
+        lng: Number(input.pickupLocation?.coordinates?.lng) || 77.209,
       },
     },
-    foodCondition: {
-      type: String,
-      enum: [
-        'Freshly Prepared',
-        'Good Condition',
-        'Sealed / Packaged',
-        'Perishable - Use Soon',
-      ],
-      default: 'Freshly Prepared',
-    },
-    image: {
-      type: String,
-      default: '',
-    },
-    safetyAcknowledged: {
-      type: Boolean,
-      required: [true, 'Food safety acknowledgement is required'],
-      validate: {
-        validator: function (val) {
-          return val === true;
-        },
-        message: 'You must confirm that this food is suitable and safe for redistribution',
-      },
-    },
+    foodCondition: input.foodCondition || 'Freshly Prepared',
+    image: input.image || '',
+    safetyAcknowledged: Boolean(input.safetyAcknowledged),
     dietaryInfo: {
-      isVegetarian: { type: Boolean, default: true },
-      isVegan: { type: Boolean, default: false },
-      allergens: [{ type: String }],
+      isVegetarian: input.dietaryInfo?.isVegetarian !== undefined ? Boolean(input.dietaryInfo.isVegetarian) : true,
+      isVegan: Boolean(input.dietaryInfo?.isVegan),
+      allergens: Array.isArray(input.dietaryInfo?.allergens) ? input.dietaryInfo.allergens : [],
     },
-    status: {
-      type: String,
-      enum: [
-        'DRAFT',
-        'AVAILABLE',
-        'REQUESTED',
-        'APPROVED',
-        'RESERVED',
-        'COMPLETED',
-        'EXPIRED',
-        'CANCELLED',
-      ],
-      default: 'AVAILABLE',
-      index: true,
-    },
-  },
-  {
-    timestamps: true,
-  }
-);
+    status,
+    createdAt: input.createdAt || now,
+    updatedAt: now,
+  };
 
-// Initialize remainingQuantity to quantity on first save
-foodListingSchema.pre('save', function (next) {
-  if (this.isNew && this.remainingQuantity === undefined) {
-    this.remainingQuantity = this.quantity;
-  }
-  // Check if past expiry
-  if (this.availableUntil && new Date() > this.availableUntil && this.status === 'AVAILABLE') {
-    this.status = 'EXPIRED';
-  }
-  next();
-});
+  const ref = getDb().collection(COLLECTION).doc();
+  await ref.set(data);
+  return { ...data, _id: ref.id, id: ref.id };
+};
 
-foodListingSchema.index({ foodName: 'text', description: 'text' });
-foodListingSchema.index({ status: 1, availableUntil: 1 });
-foodListingSchema.index({ category: 1, status: 1 });
+const findById = async (id) => {
+  if (!isValidId(id)) return null;
+  const snap = await getDb().collection(COLLECTION).doc(id).get();
+  return serializeDoc(snap);
+};
 
-module.exports = mongoose.model('FoodListing', foodListingSchema);
+const findAll = (whereClauses = []) => getAllDocs(COLLECTION, whereClauses);
+
+const updateById = async (id, updates) => {
+  if (!isValidId(id)) return null;
+  const ref = getDb().collection(COLLECTION).doc(id);
+  const payload = { ...updates, updatedAt: new Date() };
+  await ref.update(payload);
+  return findById(id);
+};
+
+const expirePastListings = async () => {
+  const db = getDb();
+  const now = new Date();
+  const candidates = await findAll();
+  const toExpire = candidates.filter(
+    (item) =>
+      ['AVAILABLE', 'REQUESTED'].includes(item.status) &&
+      item.availableUntil &&
+      toDate(item.availableUntil) < now
+  );
+  if (toExpire.length === 0) return 0;
+
+  for (let i = 0; i < toExpire.length; i += 400) {
+    const batch = db.batch();
+    toExpire.slice(i, i + 400).forEach((item) => {
+      batch.update(db.collection(COLLECTION).doc(item.id), {
+        status: 'EXPIRED',
+        updatedAt: now,
+      });
+    });
+    await batch.commit();
+  }
+  return toExpire.length;
+};
+
+const deleteAll = () => deleteCollection(COLLECTION);
+
+module.exports = {
+  COLLECTION,
+  create,
+  findById,
+  findAll,
+  updateById,
+  expirePastListings,
+  deleteAll,
+};

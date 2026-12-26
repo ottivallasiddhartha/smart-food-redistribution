@@ -1,27 +1,42 @@
 const User = require('../models/User');
+const { sortDocs } = require('../config/firestoreHelpers');
 const { logAdminAction } = require('../services/auditService');
 const {
   GOVERNMENT_ID_TYPES,
   hasValidImageSignature,
+  saveGovernmentIdDocument,
+  readGovernmentIdDocument,
 } = require('../services/governmentIdService');
 
 const saveGovernmentId = async (req, res, next) => {
   try {
     if (req.user.role !== 'donor') {
-      return res.status(403).json({ success: false, message: 'Government ID verification is for food donors only.' });
+      return res.status(403).json({
+        success: false,
+        message: 'Government ID verification is for food donors only.',
+      });
     }
 
     const { governmentIdType } = req.body;
     if (!GOVERNMENT_ID_TYPES.includes(governmentIdType)) {
-      return res.status(400).json({ success: false, message: 'Select a supported government ID type.' });
+      return res.status(400).json({
+        success: false,
+        message: 'Select a supported government ID type.',
+      });
     }
 
     if (!req.file) {
-      return res.status(400).json({ success: false, message: 'A government ID image is required.' });
+      return res.status(400).json({
+        success: false,
+        message: 'A government ID image is required.',
+      });
     }
 
     if (!hasValidImageSignature(req.file.buffer, req.file.mimetype)) {
-      return res.status(400).json({ success: false, message: 'The uploaded file is not a valid JPEG, PNG, or WebP image.' });
+      return res.status(400).json({
+        success: false,
+        message: 'The uploaded file is not a valid JPEG, PNG, or WebP image.',
+      });
     }
 
     const user = await User.findById(req.user.id);
@@ -29,27 +44,36 @@ const saveGovernmentId = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'User not found.' });
     }
     if (user.governmentId?.status === 'Approved') {
-      return res.status(409).json({ success: false, message: 'Your government ID verification is already approved.' });
+      return res.status(409).json({
+        success: false,
+        message: 'Your government ID verification is already approved.',
+      });
     }
 
-    user.governmentId = {
+    await saveGovernmentIdDocument(user._id, req.file.buffer);
+
+    const submittedAt = new Date();
+    const governmentId = {
       type: governmentIdType,
       status: 'Pending',
       rejectionReason: '',
-      submittedAt: new Date(),
+      submittedAt,
+      reviewedAt: null,
+      reviewedBy: null,
       mimeType: req.file.mimetype,
       fileSize: req.file.size,
-      documentData: req.file.buffer,
+      hasDocument: true,
     };
-    await user.save();
+
+    await User.updateById(user._id, { governmentId });
 
     res.status(201).json({
       success: true,
       message: 'Government ID submitted for review.',
       governmentId: {
-        type: user.governmentId.type,
-        status: user.governmentId.status,
-        submittedAt: user.governmentId.submittedAt,
+        type: governmentId.type,
+        status: governmentId.status,
+        submittedAt: governmentId.submittedAt,
       },
     });
   } catch (error) {
@@ -64,23 +88,28 @@ const getDonorVerifications = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Invalid verification status.' });
     }
 
-    const users = await User.find({
-      role: 'donor',
-      'governmentId.status': status,
-      'governmentId.documentData': { $exists: true },
-    })
-      .select('name email organizationName governmentId.type governmentId.status governmentId.rejectionReason governmentId.submittedAt governmentId.reviewedAt governmentId.mimeType governmentId.fileSize')
-      .sort({ 'governmentId.submittedAt': 1 })
-      .lean();
+    const donors = await User.findAll([['role', '==', 'donor']]);
+    const filtered = donors.filter(
+      (user) => user.governmentId?.hasDocument && user.governmentId?.status === status
+    );
+    const sorted = sortDocs(filtered, 'governmentId.submittedAt', 'asc');
 
     res.json({
       success: true,
-      verifications: users.map((user) => ({
+      verifications: sorted.map((user) => ({
         id: user._id,
         name: user.name,
         email: user.email,
         organizationName: user.organizationName,
-        governmentId: user.governmentId,
+        governmentId: {
+          type: user.governmentId.type,
+          status: user.governmentId.status,
+          rejectionReason: user.governmentId.rejectionReason || '',
+          submittedAt: user.governmentId.submittedAt || null,
+          reviewedAt: user.governmentId.reviewedAt || null,
+          mimeType: user.governmentId.mimeType || null,
+          fileSize: user.governmentId.fileSize || null,
+        },
       })),
     });
   } catch (error) {
@@ -90,13 +119,13 @@ const getDonorVerifications = async (req, res, next) => {
 
 const getDonorVerificationDocument = async (req, res, next) => {
   try {
-    const user = await User.findOne({
-      _id: req.params.id,
-      role: 'donor',
-      'governmentId.documentData': { $exists: true },
-    }).select('+governmentId.documentData');
+    const user = await User.findById(req.params.id);
+    if (!user || user.role !== 'donor' || !user.governmentId?.hasDocument) {
+      return res.status(404).json({ success: false, message: 'Government ID document not found.' });
+    }
 
-    if (!user?.governmentId?.documentData) {
+    const buffer = await readGovernmentIdDocument(user._id);
+    if (!buffer) {
       return res.status(404).json({ success: false, message: 'Government ID document not found.' });
     }
 
@@ -105,7 +134,7 @@ const getDonorVerificationDocument = async (req, res, next) => {
       'X-Content-Type-Options': 'nosniff',
       'Content-Disposition': 'inline; filename="government-id"',
     });
-    res.type(user.governmentId.mimeType).send(user.governmentId.documentData);
+    res.type(user.governmentId.mimeType || 'image/png').send(buffer);
   } catch (error) {
     next(error);
   }
@@ -117,24 +146,34 @@ const reviewDonorVerification = async (req, res, next) => {
     if (!['Approved', 'Rejected'].includes(status)) {
       return res.status(400).json({ success: false, message: 'Choose Approved or Rejected.' });
     }
-    if (status === 'Rejected' && (!rejectionReason || rejectionReason.trim().length < 5 || rejectionReason.trim().length > 500)) {
-      return res.status(400).json({ success: false, message: 'A rejection reason between 5 and 500 characters is required.' });
+    if (
+      status === 'Rejected' &&
+      (!rejectionReason || rejectionReason.trim().length < 5 || rejectionReason.trim().length > 500)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'A rejection reason between 5 and 500 characters is required.',
+      });
     }
 
-    const user = await User.findOne({
-      _id: req.params.id,
-      role: 'donor',
-      'governmentId.documentData': { $exists: true },
-    });
-    if (!user) {
-      return res.status(404).json({ success: false, message: 'Donor verification document not found.' });
+    const user = await User.findById(req.params.id);
+    if (!user || user.role !== 'donor' || !user.governmentId?.hasDocument) {
+      return res.status(404).json({
+        success: false,
+        message: 'Donor verification document not found.',
+      });
     }
 
-    user.governmentId.status = status;
-    user.governmentId.rejectionReason = status === 'Rejected' ? rejectionReason.trim() : '';
-    user.governmentId.reviewedAt = new Date();
-    user.governmentId.reviewedBy = req.user.id;
-    await user.save();
+    const reviewedAt = new Date();
+    const updatedGovernmentId = {
+      ...user.governmentId,
+      status,
+      rejectionReason: status === 'Rejected' ? rejectionReason.trim() : '',
+      reviewedAt,
+      reviewedBy: req.user.id,
+    };
+
+    await User.updateById(user._id, { governmentId: updatedGovernmentId });
 
     await logAdminAction({
       adminId: req.user.id,
@@ -149,10 +188,10 @@ const reviewDonorVerification = async (req, res, next) => {
       success: true,
       message: `Donor verification ${status.toLowerCase()}.`,
       governmentId: {
-        type: user.governmentId.type,
-        status: user.governmentId.status,
-        rejectionReason: user.governmentId.rejectionReason,
-        reviewedAt: user.governmentId.reviewedAt,
+        type: updatedGovernmentId.type,
+        status: updatedGovernmentId.status,
+        rejectionReason: updatedGovernmentId.rejectionReason,
+        reviewedAt: updatedGovernmentId.reviewedAt,
       },
     });
   } catch (error) {

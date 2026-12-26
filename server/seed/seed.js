@@ -1,5 +1,4 @@
 require('dotenv').config();
-const mongoose = require('mongoose');
 const { connectDB, disconnectDB } = require('../config/db');
 
 const User = require('../models/User');
@@ -16,25 +15,26 @@ const DEMO_PASSWORD = 'DemoPassword123!';
 
 const seedDatabase = async () => {
   try {
-    console.log('🌱 Starting Database Seeding (Demo Environment)...');
+    console.log('🌱 Starting Firebase Firestore Seeding (Demo Environment)...');
     await connectDB();
 
     // Clear existing collections
-    await User.deleteMany({});
-    await FoodListing.deleteMany({});
-    await FoodRequest.deleteMany({});
-    await Redistribution.deleteMany({});
-    await Reward.deleteMany({});
-    await RewardRule.deleteMany({});
-    await Notification.deleteMany({});
-    await AdminLog.deleteMany({});
-    await SystemSetting.deleteMany({});
+    await Promise.all([
+      User.deleteAll(),
+      FoodListing.deleteAll(),
+      FoodRequest.deleteAll(),
+      Redistribution.deleteAll(),
+      Reward.deleteAll(),
+      RewardRule.deleteAll(),
+      Notification.deleteAll(),
+      AdminLog.deleteAll(),
+      SystemSetting.deleteAll(),
+    ]);
 
-    console.log('🧹 Cleaned existing database collections.');
+    console.log('🧹 Cleaned existing Firestore collections.');
 
     // 1. Initialize System Settings
-    const systemSetting = await SystemSetting.create({
-      key: 'global_config',
+    const systemSetting = await SystemSetting.upsert('global_config', {
       platformName: 'Smart Food Redistribution & Reward System',
       matchingWeights: {
         availability: 30,
@@ -89,7 +89,7 @@ const seedDatabase = async () => {
     ]);
     console.log(`🎁 Seeded ${rules.length} configurable reward rules.`);
 
-    // 3. Create Demo Users (password will be hashed by pre-save hook)
+    // 3. Create Demo Users
     const admin = await User.create({
       name: 'System Administrator (Demo)',
       email: 'admin@example.com',
@@ -105,7 +105,7 @@ const seedDatabase = async () => {
         city: 'Metropolis',
         state: 'State',
         zip: '10001',
-        coordinates: { lat: 28.6139, lng: 77.2090 },
+        coordinates: { lat: 28.6139, lng: 77.209 },
       },
     });
 
@@ -119,12 +119,19 @@ const seedDatabase = async () => {
       organizationName: 'City Harvest Catering Co.',
       organizationType: 'Caterer',
       rewardPoints: 40,
+      governmentId: {
+        type: 'PAN Card',
+        status: 'Approved',
+        submittedAt: new Date(),
+        reviewedAt: new Date(),
+        hasDocument: false,
+      },
       address: {
         street: '42 Culinary Way',
         city: 'Metropolis',
         state: 'State',
         zip: '10002',
-        coordinates: { lat: 28.6150, lng: 77.2100 },
+        coordinates: { lat: 28.615, lng: 77.21 },
       },
     });
 
@@ -147,7 +154,7 @@ const seedDatabase = async () => {
         city: 'Metropolis',
         state: 'State',
         zip: '10003',
-        coordinates: { lat: 28.6200, lng: 77.2150 },
+        coordinates: { lat: 28.62, lng: 77.215 },
       },
     });
 
@@ -166,7 +173,7 @@ const seedDatabase = async () => {
         city: 'Metropolis',
         state: 'State',
         zip: '10004',
-        coordinates: { lat: 28.6140, lng: 77.2120 },
+        coordinates: { lat: 28.614, lng: 77.212 },
       },
     });
 
@@ -187,16 +194,16 @@ const seedDatabase = async () => {
       quantity: 20,
       remainingQuantity: 20,
       unit: 'Meals',
-      preparationDateTime: new Date(now.getTime() - 1 * 60 * 60 * 1000), // 1 hour ago
+      preparationDateTime: new Date(now.getTime() - 1 * 60 * 60 * 1000),
       availableFrom: now,
-      availableUntil: new Date(now.getTime() + 8 * 60 * 60 * 1000), // 8 hours from now
+      availableUntil: new Date(now.getTime() + 8 * 60 * 60 * 1000),
       pickupLocation: {
         address: '42 Culinary Way, Kitchen Loading Bay B',
         city: 'Metropolis',
         state: 'State',
         zip: '10002',
         instructions: 'Enter through Service Gate 2 and ring the kitchen doorbell.',
-        coordinates: { lat: 28.6150, lng: 77.2100 },
+        coordinates: { lat: 28.615, lng: 77.21 },
       },
       foodCondition: 'Freshly Prepared',
       image: 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=800&q=80',
@@ -205,7 +212,7 @@ const seedDatabase = async () => {
       status: 'AVAILABLE',
     });
 
-    const listing2 = await FoodListing.create({
+    await FoodListing.create({
       donor: donor._id,
       foodName: 'Fresh Organic Farm Spinach & Tomatoes',
       category: 'Vegetables',
@@ -215,14 +222,14 @@ const seedDatabase = async () => {
       unit: 'kg',
       preparationDateTime: new Date(now.getTime() - 4 * 60 * 60 * 1000),
       availableFrom: now,
-      availableUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000), // 24 hours
+      availableUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
       pickupLocation: {
         address: '42 Culinary Way',
         city: 'Metropolis',
         state: 'State',
         zip: '10002',
         instructions: 'Cold storage unit 3.',
-        coordinates: { lat: 28.6150, lng: 77.2100 },
+        coordinates: { lat: 28.615, lng: 77.21 },
       },
       foodCondition: 'Good Condition',
       image: 'https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=800&q=80',
@@ -231,7 +238,7 @@ const seedDatabase = async () => {
       status: 'AVAILABLE',
     });
 
-    const listing3 = await FoodListing.create({
+    await FoodListing.create({
       donor: donor._id,
       foodName: 'Artisan Sourdough & Multigrain Loaves',
       category: 'Bakery',
@@ -248,7 +255,7 @@ const seedDatabase = async () => {
         state: 'State',
         zip: '10002',
         instructions: 'Bakery counter side entrance.',
-        coordinates: { lat: 28.6150, lng: 77.2100 },
+        coordinates: { lat: 28.615, lng: 77.21 },
       },
       foodCondition: 'Sealed / Packaged',
       image: 'https://images.unsplash.com/photo-1509440159596-0249088772ff?auto=format&fit=crop&w=800&q=80',
@@ -257,7 +264,6 @@ const seedDatabase = async () => {
       status: 'AVAILABLE',
     });
 
-    // Listing 4: Sample Completed Redistribution for historical charts
     const listingPast = await FoodListing.create({
       donor: donor._id,
       foodName: 'Mixed Fruit Salad & Orange Juice',
@@ -275,7 +281,7 @@ const seedDatabase = async () => {
         state: 'State',
         zip: '10002',
         instructions: 'Event hall rear dock.',
-        coordinates: { lat: 28.6150, lng: 77.2100 },
+        coordinates: { lat: 28.615, lng: 77.21 },
       },
       foodCondition: 'Good Condition',
       image: 'https://images.unsplash.com/photo-1519996529931-28324d5a630e?auto=format&fit=crop&w=800&q=80',
@@ -329,7 +335,7 @@ const seedDatabase = async () => {
       verifiedAt: new Date(now.getTime() - 28 * 60 * 60 * 1000),
     });
 
-    const recipientReward = await Reward.create({
+    await Reward.create({
       user: recipient._id,
       points: 10,
       reason: 'Verified food collection (25 Portions)',
@@ -339,7 +345,7 @@ const seedDatabase = async () => {
       verifiedAt: new Date(now.getTime() - 28 * 60 * 60 * 1000),
     });
 
-    const volunteerReward = await Reward.create({
+    await Reward.create({
       user: volunteer._id,
       points: 5,
       reason: 'Supported redistribution pickup & handover',
@@ -352,7 +358,7 @@ const seedDatabase = async () => {
     console.log('🏆 Seeded sample redistribution and verified reward transactions.');
 
     // 7. Seed Initial Notifications
-    await Notification.create([
+    await Notification.insertMany([
       {
         user: recipient._id,
         title: '🍲 Fresh Surplus Available in Your Area',
@@ -372,27 +378,25 @@ const seedDatabase = async () => {
     ]);
 
     // 8. Seed Admin Audit Logs
-    await AdminLog.create([
-      {
-        admin: admin._id,
-        action: 'SETTINGS_UPDATED',
-        targetType: 'SystemSetting',
-        targetId: systemSetting._id.toString(),
-        description: 'Initialized global platform matching weights and safety policies.',
-        ipAddress: '127.0.0.1',
-      },
-      {
-        admin: admin._id,
-        action: 'REWARD_RULE_CREATED',
-        targetType: 'RewardRule',
-        targetId: rules[0]._id.toString(),
-        description: 'Configured standard donation reward rule (10 pts).',
-        ipAddress: '127.0.0.1',
-      },
-    ]);
+    await AdminLog.create({
+      admin: admin._id,
+      action: 'SETTINGS_UPDATED',
+      targetType: 'SystemSetting',
+      targetId: systemSetting._id,
+      description: 'Initialized global platform matching weights and safety policies.',
+      ipAddress: '127.0.0.1',
+    });
+    await AdminLog.create({
+      admin: admin._id,
+      action: 'REWARD_RULE_CREATED',
+      targetType: 'RewardRule',
+      targetId: rules[0]._id,
+      description: 'Configured standard donation reward rule (10 pts).',
+      ipAddress: '127.0.0.1',
+    });
 
     console.log('📜 Seeded audit logs and initial notifications.');
-    console.log('✅ Demo Database Seed Completed Successfully!');
+    console.log('✅ Firebase Firestore Demo Seed Completed Successfully!');
 
     if (require.main === module) {
       await disconnectDB();

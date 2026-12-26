@@ -19,8 +19,11 @@ const protect = async (req, res, next) => {
   }
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'dev_jwt_secret_smart_food_redistribution_key_2026');
-    const user = await User.findById(decoded.id).select('-password');
+    const decoded = jwt.verify(
+      token,
+      process.env.JWT_SECRET || 'dev_jwt_secret_smart_food_redistribution_key_2026'
+    );
+    const user = await User.findById(decoded.id);
 
     if (!user) {
       return res.status(401).json({

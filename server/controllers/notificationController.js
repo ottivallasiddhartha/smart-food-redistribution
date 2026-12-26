@@ -1,4 +1,5 @@
 const Notification = require('../models/Notification');
+const { sortDocs, paginateDocs } = require('../config/firestoreHelpers');
 
 // @desc    Get user notifications
 // @route   GET /api/notifications
@@ -6,22 +7,16 @@ const Notification = require('../models/Notification');
 const getNotifications = async (req, res, next) => {
   try {
     const { unreadOnly, page = 1, limit = 30 } = req.query;
-    const query = { user: req.user.id };
+    const allUserNotifications = await Notification.findAll([['user', '==', req.user.id]]);
+    const unreadCount = allUserNotifications.filter((n) => !n.isRead).length;
 
+    let items = allUserNotifications;
     if (unreadOnly === 'true') {
-      query.isRead = false;
+      items = items.filter((n) => !n.isRead);
     }
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 30;
-    const skip = (pageNum - 1) * limitNum;
-
-    const unreadCount = await Notification.countDocuments({ user: req.user.id, isRead: false });
-    const total = await Notification.countDocuments(query);
-    const notifications = await Notification.find(query)
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limitNum);
+    items = sortDocs(items, 'createdAt', 'desc');
+    const { items: notifications, total } = paginateDocs(items, page, limit);
 
     res.json({
       success: true,
@@ -39,22 +34,18 @@ const getNotifications = async (req, res, next) => {
 // @access  Private
 const markAsRead = async (req, res, next) => {
   try {
-    const notification = await Notification.findOne({
-      _id: req.params.id,
-      user: req.user.id,
-    });
+    const notification = await Notification.findById(req.params.id);
 
-    if (!notification) {
+    if (!notification || notification.user !== req.user.id) {
       return res.status(404).json({ success: false, message: 'Notification not found' });
     }
 
-    notification.isRead = true;
-    await notification.save();
+    const updated = await Notification.updateById(notification._id, { isRead: true });
 
     res.json({
       success: true,
       message: 'Notification marked as read',
-      notification,
+      notification: updated,
     });
   } catch (error) {
     next(error);
@@ -66,7 +57,7 @@ const markAsRead = async (req, res, next) => {
 // @access  Private
 const markAllAsRead = async (req, res, next) => {
   try {
-    await Notification.updateMany({ user: req.user.id, isRead: false }, { $set: { isRead: true } });
+    await Notification.markAllReadForUser(req.user.id);
 
     res.json({
       success: true,

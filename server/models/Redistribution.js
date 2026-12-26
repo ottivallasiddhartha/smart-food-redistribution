@@ -1,95 +1,76 @@
-const mongoose = require('mongoose');
+const { getDb } = require('../config/firebase');
+const {
+  COLLECTIONS,
+  isValidId,
+  toDate,
+  serializeDoc,
+  getAllDocs,
+  deleteCollection,
+} = require('../config/firestoreHelpers');
 
-const redistributionSchema = new mongoose.Schema(
-  {
-    listing: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: 'FoodListing',
-      required: true,
-      index: true,
-    },
-    request: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: 'FoodRequest',
-      required: true,
-      unique: true, // One redistribution per approved request
-    },
-    donor: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: 'User',
-      required: true,
-      index: true,
-    },
-    recipient: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: 'User',
-      required: true,
-      index: true,
-    },
-    volunteer: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: 'User',
-      index: true,
-      default: null,
-    },
-    quantity: {
-      type: Number,
-      required: true,
-    },
-    unit: {
-      type: String,
-      default: 'Meals',
-    },
+const COLLECTION = COLLECTIONS.REDISTRIBUTIONS;
+
+const generateVerificationCode = () =>
+  Math.floor(100000 + Math.random() * 900000).toString();
+
+const create = async (input) => {
+  const now = new Date();
+  const data = {
+    listing: input.listing,
+    request: input.request,
+    donor: input.donor,
+    recipient: input.recipient,
+    volunteer: input.volunteer || null,
+    quantity: Number(input.quantity),
+    unit: input.unit || 'Meals',
     pickupLocation: {
-      address: { type: String, required: true },
-      city: { type: String, default: 'Metropolis' },
-      state: { type: String, default: 'State' },
-      zip: { type: String, default: '' },
-      instructions: { type: String, default: '' },
+      address: input.pickupLocation?.address || 'Community Center',
+      city: input.pickupLocation?.city || 'Metropolis',
+      state: input.pickupLocation?.state || 'State',
+      zip: input.pickupLocation?.zip || '',
+      instructions: input.pickupLocation?.instructions || '',
     },
-    scheduledTime: {
-      type: Date,
-      default: Date.now,
-    },
-    handoverTime: {
-      type: Date,
-    },
-    status: {
-      type: String,
-      enum: ['SCHEDULED', 'PICKUP_PENDING', 'COLLECTED', 'COMPLETED', 'CANCELLED'],
-      default: 'SCHEDULED',
-      index: true,
-    },
-    donorConfirmed: {
-      type: Boolean,
-      default: false,
-    },
-    recipientConfirmed: {
-      type: Boolean,
-      default: false,
-    },
-    volunteerConfirmed: {
-      type: Boolean,
-      default: false,
-    },
-    verificationNotes: {
-      type: String,
-      default: '',
-    },
-    verificationCode: {
-      type: String,
-      default: () => Math.floor(100000 + Math.random() * 900000).toString(),
-    },
-    cancellationReason: {
-      type: String,
-      default: '',
-    },
-  },
-  {
-    timestamps: true,
-  }
-);
+    scheduledTime: toDate(input.scheduledTime) || now,
+    handoverTime: toDate(input.handoverTime) || null,
+    status: input.status || 'SCHEDULED',
+    donorConfirmed: Boolean(input.donorConfirmed),
+    recipientConfirmed: Boolean(input.recipientConfirmed),
+    volunteerConfirmed: Boolean(input.volunteerConfirmed),
+    verificationNotes: input.verificationNotes || '',
+    verificationCode: input.verificationCode || generateVerificationCode(),
+    cancellationReason: input.cancellationReason || '',
+    createdAt: input.createdAt || now,
+    updatedAt: now,
+  };
 
-redistributionSchema.index({ status: 1, createdAt: -1 });
+  const ref = getDb().collection(COLLECTION).doc();
+  await ref.set(data);
+  return { ...data, _id: ref.id, id: ref.id };
+};
 
-module.exports = mongoose.model('Redistribution', redistributionSchema);
+const findById = async (id) => {
+  if (!isValidId(id)) return null;
+  const snap = await getDb().collection(COLLECTION).doc(id).get();
+  return serializeDoc(snap);
+};
+
+const findAll = (whereClauses = []) => getAllDocs(COLLECTION, whereClauses);
+
+const updateById = async (id, updates) => {
+  if (!isValidId(id)) return null;
+  const ref = getDb().collection(COLLECTION).doc(id);
+  await ref.update({ ...updates, updatedAt: new Date() });
+  return findById(id);
+};
+
+const deleteAll = () => deleteCollection(COLLECTION);
+
+module.exports = {
+  COLLECTION,
+  generateVerificationCode,
+  create,
+  findById,
+  findAll,
+  updateById,
+  deleteAll,
+};

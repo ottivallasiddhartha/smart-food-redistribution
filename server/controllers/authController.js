@@ -3,10 +3,11 @@ const User = require('../models/User');
 const {
   GOVERNMENT_ID_TYPES,
   hasValidImageSignature,
+  saveGovernmentIdDocument,
 } = require('../services/governmentIdService');
 
 const publicUser = (user) => ({
-  id: user._id,
+  id: user._id || user.id,
   name: user.name,
   email: user.email,
   phone: user.phone,
@@ -17,13 +18,16 @@ const publicUser = (user) => ({
   rewardPoints: user.rewardPoints,
   address: user.address,
   preferences: user.preferences,
-  governmentId: user.role === 'donor' ? {
-    type: user.governmentId?.type || '',
-    status: user.governmentId?.status || 'Pending',
-    rejectionReason: user.governmentId?.rejectionReason || '',
-    submittedAt: user.governmentId?.submittedAt || null,
-    reviewedAt: user.governmentId?.reviewedAt || null,
-  } : undefined,
+  governmentId:
+    user.role === 'donor'
+      ? {
+          type: user.governmentId?.type || '',
+          status: user.governmentId?.status || 'Pending',
+          rejectionReason: user.governmentId?.rejectionReason || '',
+          submittedAt: user.governmentId?.submittedAt || null,
+          reviewedAt: user.governmentId?.reviewedAt || null,
+        }
+      : undefined,
 });
 
 const generateToken = (id) => {
@@ -80,7 +84,7 @@ const registerUser = async (req, res, next) => {
       }
     }
 
-    const userExists = await User.findOne({ email: email.toLowerCase() });
+    const userExists = await User.findByEmail(email.toLowerCase());
     if (userExists) {
       return res.status(400).json({
         success: false,
@@ -101,13 +105,24 @@ const registerUser = async (req, res, next) => {
         governmentId: {
           type: req.body.governmentIdType,
           status: 'Pending',
+          rejectionReason: '',
           submittedAt: new Date(),
           mimeType: req.file.mimetype,
           fileSize: req.file.size,
-          documentData: req.file.buffer,
+          hasDocument: true,
         },
       }),
     });
+
+    if (req.file) {
+      try {
+        await saveGovernmentIdDocument(user._id, req.file.buffer);
+      } catch (uploadErr) {
+        // Roll back user creation if document chunk write fails
+        await User.deleteById(user._id).catch(() => {});
+        throw uploadErr;
+      }
+    }
 
     const token = generateToken(user._id);
 
@@ -129,8 +144,7 @@ const loginUser = async (req, res, next) => {
   try {
     const { email, password } = req.body;
 
-    // Must explicitly select password because select: false in schema
-    const user = await User.findOne({ email: email.toLowerCase() }).select('+password');
+    const user = await User.findByEmail(email.toLowerCase(), { includePassword: true });
 
     if (!user) {
       return res.status(401).json({
@@ -139,7 +153,7 @@ const loginUser = async (req, res, next) => {
       });
     }
 
-    const isMatch = await user.matchPassword(password);
+    const isMatch = await User.matchPassword(password, user.password);
     if (!isMatch) {
       return res.status(401).json({
         success: false,

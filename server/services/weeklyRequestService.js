@@ -1,3 +1,11 @@
+const { getDb } = require('../config/firebase');
+const {
+  COLLECTIONS,
+  toDate,
+  serializeDoc,
+  stripSensitiveUserFields,
+} = require('../config/firestoreHelpers');
+
 const TIME_ZONE = 'Asia/Kolkata';
 const DEFAULT_WEEKLY_REQUEST_LIMIT = 3;
 
@@ -32,11 +40,11 @@ const getIndianWeek = (date = new Date()) => {
 
 const getRecipientWeeklyUsage = (user, date = new Date()) => {
   const { weekStart, nextReset, weekStartDate } = getIndianWeek(date);
-  const usageWeekStart = user.weeklyRequestUsage?.weekStart;
-  const used = usageWeekStart && new Date(usageWeekStart).getTime() === weekStart.getTime()
-    ? user.weeklyRequestUsage.count || 0
+  const usageWeekStart = toDate(user?.weeklyRequestUsage?.weekStart);
+  const used = usageWeekStart && usageWeekStart.getTime() === weekStart.getTime()
+    ? Number(user.weeklyRequestUsage.count || 0)
     : 0;
-  const limit = Number.isInteger(user.weeklyRequestLimit)
+  const limit = Number.isInteger(user?.weeklyRequestLimit)
     ? user.weeklyRequestLimit
     : DEFAULT_WEEKLY_REQUEST_LIMIT;
 
@@ -51,84 +59,111 @@ const getRecipientWeeklyUsage = (user, date = new Date()) => {
   };
 };
 
-const initializeWeeklyRequestUsage = async (User, FoodRequest, recipientId, date = new Date()) => {
+const countPriorRequestsInWeek = async (FoodRequest, recipientId, weekStart, nextReset) => {
+  const reqs = await FoodRequest.findAll([['recipient', '==', recipientId]]);
+  return reqs.filter((r) => {
+    const rt = toDate(r.requestTime);
+    return rt && rt >= weekStart && rt < nextReset;
+  }).length;
+};
+
+const initializeWeeklyRequestUsage = async (_User, FoodRequest, recipientId, date = new Date()) => {
+  const db = getDb();
   const { weekStart, nextReset } = getIndianWeek(date);
-  const user = await User.exists({
-    _id: recipientId,
-    role: 'recipient',
-    'weeklyRequestUsage.weekStart': weekStart,
-  });
-  if (user) return;
+  const userRef = db.collection(COLLECTIONS.USERS).doc(recipientId);
+  const snap = await userRef.get();
+  if (!snap.exists) return;
 
-  const priorRequestCount = await FoodRequest.countDocuments({
-    recipient: recipientId,
-    requestTime: { $gte: weekStart, $lt: nextReset },
-  });
-  await User.updateOne(
-    {
-      _id: recipientId,
-      role: 'recipient',
-      'weeklyRequestUsage.weekStart': { $ne: weekStart },
-    },
-    {
-      $set: {
-        weeklyRequestUsage: {
-          weekStart,
-          count: priorRequestCount,
-        },
+  const data = snap.data();
+  if (data.role !== 'recipient') return;
+  const existingStart = toDate(data.weeklyRequestUsage?.weekStart);
+  if (existingStart && existingStart.getTime() === weekStart.getTime()) {
+    return;
+  }
+
+  const priorRequestCount = await countPriorRequestsInWeek(FoodRequest, recipientId, weekStart, nextReset);
+  await db.runTransaction(async (tx) => {
+    const freshSnap = await tx.get(userRef);
+    if (!freshSnap.exists) return;
+    const freshData = freshSnap.data();
+    const freshStart = toDate(freshData.weeklyRequestUsage?.weekStart);
+    if (freshStart && freshStart.getTime() === weekStart.getTime()) return;
+    tx.update(userRef, {
+      weeklyRequestUsage: {
+        weekStart,
+        count: priorRequestCount,
       },
+      updatedAt: new Date(),
+    });
+  });
+};
+
+const reserveWeeklyRequest = async (_User, FoodRequest, recipientId, date = new Date()) => {
+  const db = getDb();
+  const { weekStart, nextReset } = getIndianWeek(date);
+  await initializeWeeklyRequestUsage(_User, FoodRequest, recipientId, date);
+
+  const userRef = db.collection(COLLECTIONS.USERS).doc(recipientId);
+
+  // Backfill count outside transaction in case week rolled over between calls
+  const priorCount = await countPriorRequestsInWeek(FoodRequest, recipientId, weekStart, nextReset);
+
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(userRef);
+    if (!snap.exists) return null;
+    const data = snap.data();
+    if (data.role !== 'recipient') return null;
+
+    const existingStart = toDate(data.weeklyRequestUsage?.weekStart);
+    const sameWeek = existingStart && existingStart.getTime() === weekStart.getTime();
+    const currentCount = sameWeek ? Number(data.weeklyRequestUsage.count || 0) : priorCount;
+    const limit = Number.isInteger(data.weeklyRequestLimit)
+      ? data.weeklyRequestLimit
+      : DEFAULT_WEEKLY_REQUEST_LIMIT;
+
+    if (currentCount >= limit) {
+      return null;
     }
-  );
+
+    const updatedUsage = {
+      weekStart,
+      count: currentCount + 1,
+    };
+
+    tx.update(userRef, {
+      weeklyRequestUsage: updatedUsage,
+      updatedAt: new Date(),
+    });
+
+    const user = stripSensitiveUserFields({
+      ...serializeDoc(snap),
+      weeklyRequestUsage: updatedUsage,
+    });
+
+    return { weekStart, user };
+  });
 };
 
-const reserveWeeklyRequest = async (User, FoodRequest, recipientId, date = new Date()) => {
-  const { weekStart } = getIndianWeek(date);
-  await initializeWeeklyRequestUsage(User, FoodRequest, recipientId, date);
-  const sameWeekCount = {
-    $cond: [
-      { $eq: ['$weeklyRequestUsage.weekStart', weekStart] },
-      { $ifNull: ['$weeklyRequestUsage.count', 0] },
-      0,
-    ],
-  };
-
-  const user = await User.findOneAndUpdate(
-    {
-      _id: recipientId,
-      role: 'recipient',
-      $expr: {
-        $lt: [
-          sameWeekCount,
-          { $ifNull: ['$weeklyRequestLimit', DEFAULT_WEEKLY_REQUEST_LIMIT] },
-        ],
-      },
-    },
-    [
-      {
-        $set: {
-          weeklyRequestUsage: {
-            weekStart,
-            count: { $add: [sameWeekCount, 1] },
-          },
+const releaseWeeklyRequest = async (_User, recipientId, weekStart) => {
+  const db = getDb();
+  const userRef = db.collection(COLLECTIONS.USERS).doc(recipientId);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(userRef);
+    if (!snap.exists) return;
+    const data = snap.data();
+    if (data.role !== 'recipient') return;
+    const existingStart = toDate(data.weeklyRequestUsage?.weekStart);
+    const currentCount = Number(data.weeklyRequestUsage?.count || 0);
+    if (existingStart && existingStart.getTime() === toDate(weekStart)?.getTime() && currentCount > 0) {
+      tx.update(userRef, {
+        weeklyRequestUsage: {
+          weekStart: existingStart,
+          count: currentCount - 1,
         },
-      },
-    ],
-    { new: true }
-  );
-
-  return user ? { weekStart, user } : null;
-};
-
-const releaseWeeklyRequest = async (User, recipientId, weekStart) => {
-  await User.updateOne(
-    {
-      _id: recipientId,
-      role: 'recipient',
-      'weeklyRequestUsage.weekStart': weekStart,
-      'weeklyRequestUsage.count': { $gt: 0 },
-    },
-    { $inc: { 'weeklyRequestUsage.count': -1 } }
-  );
+        updatedAt: new Date(),
+      });
+    }
+  });
 };
 
 module.exports = {
