@@ -1,0 +1,24 @@
+{
+  "name": "smart-food-redistribution",
+  "version": "1.0.0",
+  "description": "Smart Food Redistribution and Reward System",
+  "scripts": {
+    "install:server": "cd server && npm install",
+    "install:client": "cd client && npm install",
+    "install:all": "npm run install:server && npm run install:client",
+    "server": "cd server && npm start",
+    "server:dev": "cd server && npm run dev",
+    "client": "cd client && npm run dev",
+    "seed": "cd server && npm run seed",
+    "test": "cd server && npm test"
+  },
+  "keywords": [
+    "food-waste",
+    "redistribution",
+    "rewards",
+    "sustainability",
+    "full-stack"
+  ],
+  "author": "Smart Food Redistribution Team",
+  "license": "ISC"
+}
